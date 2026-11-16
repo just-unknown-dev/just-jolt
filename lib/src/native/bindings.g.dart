@@ -2210,6 +2210,91 @@ external void jj_joint_set_motor(int joint, int state, double target);
 @ffi.Native<ffi.Float Function(ffi.Int64)>(isLeaf: true)
 external double jj_joint_value(int joint);
 
+/// Makes a ragdoll of count parts (each after its parent) and adds it to
+/// the world, awake. Each part is a body (jj_ragdoll_body) joined to its
+/// parent by a swing-twist joint; a part does not collide with its parent,
+/// nor with parts it overlaps as made. Returns 0 for a dead world, a part
+/// whose parent is not before it, a missing shape or a layer out of range.
+@ffi.Native<
+  ffi.Int64 Function(
+    ffi.Int64,
+    ffi.Pointer<JJ_RagdollPart>,
+    ffi.Int32,
+    ffi.Pointer<JJ_RagdollSettings>,
+  )
+>()
+external int jj_ragdoll_create(
+  int world,
+  ffi.Pointer<JJ_RagdollPart> parts,
+  int count,
+  ffi.Pointer<JJ_RagdollSettings> settings,
+);
+
+/// Removes a ragdoll and destroys its bodies and joints.
+@ffi.Native<ffi.Void Function(ffi.Int64)>()
+external void jj_ragdoll_destroy(int ragdoll);
+
+/// Whether ragdoll is alive.
+@ffi.Native<ffi.Bool Function(ffi.Int64)>(isLeaf: true)
+external bool jj_ragdoll_valid(int ragdoll);
+
+/// How many parts it has; 0 for a dead handle.
+@ffi.Native<ffi.Int32 Function(ffi.Int64)>(isLeaf: true)
+external int jj_ragdoll_part_count(int ragdoll);
+
+/// Part part's body (its handle, as jj_body_create's); 0 when out of
+/// range. jj_body_destroy leaves a ragdoll's bodies alone.
+@ffi.Native<ffi.Int64 Function(ffi.Int64, ffi.Int32)>(isLeaf: true)
+external int jj_ragdoll_body(int ragdoll, int part1);
+
+/// Moves every part at once to transforms (seven floats a part: position,
+/// then rotation x y z w), and sets its velocities from velocities (six a
+/// part: linear, then angular) or to 0 when velocities is null. Wakes it.
+@ffi.Native<
+  ffi.Void Function(ffi.Int64, ffi.Pointer<ffi.Float>, ffi.Pointer<ffi.Float>)
+>(isLeaf: true)
+external void jj_ragdoll_set_pose(
+  int ragdoll,
+  ffi.Pointer<ffi.Float> transforms,
+  ffi.Pointer<ffi.Float> velocities,
+);
+
+/// Every part's position and rotation, seven floats a part, into out.
+/// Returns the parts written.
+@ffi.Native<ffi.Int32 Function(ffi.Int64, ffi.Pointer<ffi.Float>, ffi.Int32)>(
+  isLeaf: true,
+)
+external int jj_ragdoll_read_pose(
+  int ragdoll,
+  ffi.Pointer<ffi.Float> out,
+  int capacity,
+);
+
+/// Sets each part's velocities so it reaches transforms (seven floats a
+/// part) in dt seconds — a ragdoll led by a pose instead of falling.
+@ffi.Native<ffi.Void Function(ffi.Int64, ffi.Pointer<ffi.Float>, ffi.Float)>(
+  isLeaf: true,
+)
+external void jj_ragdoll_drive(
+  int ragdoll,
+  ffi.Pointer<ffi.Float> transforms,
+  double dt,
+);
+
+/// Pushes part part by impulse (N s, three floats) at its centre of mass.
+@ffi.Native<ffi.Void Function(ffi.Int64, ffi.Int32, ffi.Pointer<ffi.Float>)>(
+  isLeaf: true,
+)
+external void jj_ragdoll_add_impulse(
+  int ragdoll,
+  int part1,
+  ffi.Pointer<ffi.Float> impulse,
+);
+
+/// How many ragdolls a world holds.
+@ffi.Native<ffi.Int32 Function(ffi.Int64)>(isLeaf: true)
+external int jj_world_ragdoll_count(int world);
+
 /// Makes a character with its feet at position (three floats). Returns 0
 /// for a dead world, a layer out of range, a radius that is not above 0,
 /// or a negative halfHeight.
@@ -3240,6 +3325,92 @@ final class JJ_CharacterContact extends ffi.Struct {
   /// Whether it actually collided (false for a predicted contact).
   @ffi.Bool()
   external bool hadCollision;
+}
+
+/// One part of a ragdoll: a body, and how it hangs from its parent part.
+/// Places, pivots and axes are in world space, as the ragdoll is made.
+final class JJ_RagdollPart extends ffi.Struct {
+  /// The part it hangs from, by index (lower than its own); -1 for the
+  /// root.
+  @ffi.Int32()
+  external int parent;
+
+  /// Its shape (joltc's), kept by the part.
+  external ffi.Pointer<JPH_Shape> shape;
+
+  /// Where it starts, in metres.
+  @ffi.Array.multi([3])
+  external ffi.Array<ffi.Float> position;
+
+  /// Unit quaternion x y z w.
+  @ffi.Array.multi([4])
+  external ffi.Array<ffi.Float> rotation;
+
+  /// Mass in kg; 0 or less computes it from the shape.
+  @ffi.Float()
+  external double mass;
+
+  /// Where it is joined to its parent.
+  @ffi.Array.multi([3])
+  external ffi.Array<ffi.Float> pivot;
+
+  /// The joint's twist axis: along the part, away from its parent.
+  @ffi.Array.multi([3])
+  external ffi.Array<ffi.Float> twistAxis;
+
+  /// Square to twistAxis: the axis the plane cone opens about.
+  @ffi.Array.multi([3])
+  external ffi.Array<ffi.Float> planeAxis;
+
+  /// How far it swings about planeAxis' normal, radians (half the cone).
+  @ffi.Float()
+  external double normalHalfCone;
+
+  /// How far it swings about planeAxis, radians (half the cone).
+  @ffi.Float()
+  external double planeHalfCone;
+
+  /// How far it twists about twistAxis, radians, each way (min below 0).
+  @ffi.Float()
+  external double twistMin;
+
+  @ffi.Float()
+  external double twistMax;
+
+  /// Friction torque in the joint, N m: how stiffly it hangs.
+  @ffi.Float()
+  external double maxFrictionTorque;
+}
+
+/// How every part of a ragdoll is made.
+final class JJ_RagdollSettings extends ffi.Struct {
+  /// Collision layer, 0-15.
+  @ffi.Int32()
+  external int layer;
+
+  /// As a body's (JJ_BodySettings).
+  @ffi.Float()
+  external double friction;
+
+  @ffi.Float()
+  external double restitution;
+
+  @ffi.Float()
+  external double linearDamping;
+
+  @ffi.Float()
+  external double angularDamping;
+
+  @ffi.Float()
+  external double gravityFactor;
+
+  /// 0 discrete, 1 linear cast.
+  @ffi.Int32()
+  external int motionQuality;
+
+  /// Kept on every part's body as its user data.
+  @ffi.Uint64()
+  external int userData;
 }
 
 const int JJ_LAYER_COUNT = 16;

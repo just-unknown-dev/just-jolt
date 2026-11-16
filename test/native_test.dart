@@ -1,5 +1,5 @@
 // The native layer on its own: Jolt builds and initialises, and worlds,
-// bodies, joints and characters can be torn down in any order. Ported from
+// bodies, joints, characters and ragdolls can be torn down in any order. Ported from
 // just_physics_engine's Box2D teardown cases: a hot restart finalizes
 // everything at once, in whatever order the GC finds it, so a world can go
 // before its own bodies. If one of these regresses the test runner crashes
@@ -9,6 +9,7 @@
 library;
 
 import 'dart:ffi';
+import 'dart:math' as math;
 
 import 'package:ffi/ffi.dart';
 import 'package:test/test.dart';
@@ -79,6 +80,49 @@ int _character(Arena arena, int world) {
   final p = arena<Float>(3);
   return jj_character_create(world, s, p);
 }
+
+/// Three 0.2 m boxes along +X, 0.25 m apart, at height [y].
+int _ragdoll(Arena arena, int world, {double y = 0}) {
+  final shape = _boxShape(arena, 0.1);
+  final parts = arena<JJ_RagdollPart>(3);
+  for (var i = 0; i < 3; i++) {
+    final p = parts[i];
+    p
+      ..parent = i - 1
+      ..shape = shape
+      ..position[0] = i * 0.25
+      ..position[1] = y
+      ..rotation[3] = 1
+      ..pivot[0] = i * 0.25 - 0.125
+      ..pivot[1] = y
+      ..twistAxis[0] = 1
+      ..planeAxis[1] = 1
+      ..normalHalfCone = math.pi / 4
+      ..planeHalfCone = math.pi / 4
+      ..twistMin = -math.pi / 6
+      ..twistMax = math.pi / 6;
+  }
+  final s = arena<JJ_RagdollSettings>();
+  s.ref
+    ..friction = 0.5
+    ..gravityFactor = 1
+    ..userData = 42;
+  final ragdoll = jj_ragdoll_create(world, parts, 3, s);
+  jj_shape_release(shape.cast()); // The parts keep their own references.
+  return ragdoll;
+}
+
+List<double> _pose(Arena arena, int ragdoll) {
+  final out = arena<Float>(21);
+  expect(jj_ragdoll_read_pose(ragdoll, out, 3), 3);
+  return [for (var i = 0; i < 21; i++) out[i]];
+}
+
+double _gap(List<double> pose, int a, int b) => math.sqrt(
+  math.pow(pose[a * 7] - pose[b * 7], 2) +
+      math.pow(pose[a * 7 + 1] - pose[b * 7 + 1], 2) +
+      math.pow(pose[a * 7 + 2] - pose[b * 7 + 2], 2),
+);
 
 void main() {
   setUpAll(() => expect(jj_init(-1), isTrue));
@@ -413,6 +457,118 @@ void main() {
         jj_debug_lines(world, 0, nullptr, 0),
         jj_has_debug_renderer() ? 0 : -1,
       );
+    });
+  });
+
+  group('ragdolls', () {
+    test('it falls together, joined', () {
+      using((arena) {
+        final world = _world(arena);
+        final ragdoll = _ragdoll(arena, world);
+        expect(ragdoll, isNot(0));
+        expect(jj_ragdoll_valid(ragdoll), isTrue);
+        expect(jj_ragdoll_part_count(ragdoll), 3);
+        expect(jj_world_ragdoll_count(world), 1);
+        expect(jj_world_body_count(world), 3);
+        // The middle part pushed: the ends must follow it.
+        final push = arena<Float>(3)..[2] = 30;
+        jj_ragdoll_add_impulse(ragdoll, 1, push);
+        for (var i = 0; i < 60; i++) {
+          jj_world_step(world, _dt, 1);
+        }
+        final pose = _pose(arena, ragdoll);
+        expect(pose[1], greaterThan(4), reason: 'fell, +Y down');
+        expect(pose[1 * 7 + 2], greaterThan(0.5), reason: 'pushed along +Z');
+        expect(_gap(pose, 0, 1), closeTo(0.25, 0.03));
+        expect(_gap(pose, 1, 2), closeTo(0.25, 0.03));
+        // Its bodies are bodies, with handles of their own.
+        final body = jj_ragdoll_body(ragdoll, 2);
+        expect(jj_body_valid(body), isTrue);
+        expect(jj_ragdoll_body(ragdoll, 3), 0);
+        expect(jj_body_valid(ragdoll), isFalse);
+        expect(jj_joint_valid(ragdoll), isFalse);
+        expect(jj_ragdoll_valid(body), isFalse);
+      });
+    });
+
+    test('a pose set is read back; a drive leads it to one', () {
+      using((arena) {
+        final world = _world(arena);
+        final ragdoll = _ragdoll(arena, world);
+        final pose = arena<Float>(21);
+        for (var i = 0; i < 3; i++) {
+          pose[i * 7] = 10 + i * 0.25;
+          pose[i * 7 + 1] = -2;
+          pose[i * 7 + 6] = 1;
+        }
+        jj_ragdoll_set_pose(ragdoll, pose, nullptr);
+        final read = _pose(arena, ragdoll);
+        expect(read[0], closeTo(10, 1e-5));
+        expect(read[2 * 7 + 1], closeTo(-2, 1e-5));
+        // Led to 1 m further along +X over a step.
+        for (var i = 0; i < 3; i++) {
+          pose[i * 7] += 1;
+        }
+        jj_ragdoll_drive(ragdoll, pose, _dt);
+        jj_world_step(world, _dt, 1);
+        final led = _pose(arena, ragdoll);
+        expect(led[0], closeTo(11, 0.05));
+      });
+    });
+
+    test('a part is never destroyed alone; it all goes with the ragdoll', () {
+      using((arena) {
+        final world = _world(arena);
+        final ragdoll = _ragdoll(arena, world);
+        final body = jj_ragdoll_body(ragdoll, 0);
+        jj_body_destroy(body);
+        expect(jj_body_valid(body), isTrue);
+        jj_world_step(world, _dt, 1);
+        jj_ragdoll_destroy(ragdoll);
+        expect(jj_ragdoll_valid(ragdoll), isFalse);
+        expect(jj_body_valid(body), isFalse);
+        expect(jj_world_body_count(world), 0);
+        expect(jj_world_ragdoll_count(world), 0);
+        jj_ragdoll_destroy(ragdoll);
+        jj_world_step(world, _dt, 1);
+      });
+    });
+
+    test('a ragdoll goes with its world, in either order', () {
+      using((arena) {
+        final a = _world(arena);
+        final first = _ragdoll(arena, a);
+        jj_world_step(a, _dt, 1);
+        jj_world_destroy(a);
+        expect(jj_ragdoll_valid(first), isFalse);
+        expect(jj_ragdoll_part_count(first), 0);
+        jj_ragdoll_destroy(first);
+
+        final b = _world(arena);
+        final second = _ragdoll(arena, b);
+        jj_ragdoll_destroy(second);
+        jj_world_destroy(b);
+        expect(jj_live_worlds(), 0);
+      });
+    });
+
+    test('parts must follow their parents', () {
+      using((arena) {
+        final world = _world(arena);
+        final shape = _boxShape(arena, 0.1);
+        final parts = arena<JJ_RagdollPart>(2);
+        parts[0]
+          ..parent = 1
+          ..shape = shape
+          ..rotation[3] = 1;
+        parts[1]
+          ..parent = -1
+          ..shape = shape
+          ..rotation[3] = 1;
+        final s = arena<JJ_RagdollSettings>();
+        expect(jj_ragdoll_create(world, parts, 2, s), 0);
+        jj_shape_release(shape.cast());
+      });
     });
   });
 }

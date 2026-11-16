@@ -11,7 +11,7 @@
 //   - transforms read in batches (all moving bodies in one call);
 //   - queries and the character controller, writing into caller-owned
 //     buffers;
-//   - joints, and safe teardown in any order.
+//   - joints, ragdolls, and safe teardown in any order.
 //
 // Handles are int64 and never reused. A world handle packs a slot and a
 // generation; a body, joint or character handle also carries its world's
@@ -326,6 +326,53 @@ typedef struct JJ_CharacterContact {
   bool hadCollision;
 } JJ_CharacterContact;
 
+/// One part of a ragdoll: a body, and how it hangs from its parent part.
+/// Places, pivots and axes are in world space, as the ragdoll is made.
+typedef struct JJ_RagdollPart {
+  /// The part it hangs from, by index (lower than its own); -1 for the
+  /// root.
+  int32_t parent;
+  /// Its shape (joltc's), kept by the part.
+  const JPH_Shape* shape;
+  /// Where it starts, in metres.
+  float position[3];
+  /// Unit quaternion x y z w.
+  float rotation[4];
+  /// Mass in kg; 0 or less computes it from the shape.
+  float mass;
+  /// Where it is joined to its parent.
+  float pivot[3];
+  /// The joint's twist axis: along the part, away from its parent.
+  float twistAxis[3];
+  /// Square to twistAxis: the axis the plane cone opens about.
+  float planeAxis[3];
+  /// How far it swings about planeAxis' normal, radians (half the cone).
+  float normalHalfCone;
+  /// How far it swings about planeAxis, radians (half the cone).
+  float planeHalfCone;
+  /// How far it twists about twistAxis, radians, each way (min below 0).
+  float twistMin;
+  float twistMax;
+  /// Friction torque in the joint, N m: how stiffly it hangs.
+  float maxFrictionTorque;
+} JJ_RagdollPart;
+
+/// How every part of a ragdoll is made.
+typedef struct JJ_RagdollSettings {
+  /// Collision layer, 0-15.
+  int32_t layer;
+  /// As a body's (JJ_BodySettings).
+  float friction;
+  float restitution;
+  float linearDamping;
+  float angularDamping;
+  float gravityFactor;
+  /// 0 discrete, 1 linear cast.
+  int32_t motionQuality;
+  /// Kept on every part's body as its user data.
+  uint64_t userData;
+} JJ_RagdollSettings;
+
 /* ---- Library ------------------------------------------------------------ */
 
 /// Jolt's version as (major << 16) | (minor << 8) | patch.
@@ -481,6 +528,53 @@ JJ_API void jj_joint_set_motor(int64_t joint, int32_t state, float target);
 
 /// Hinge: angle (radians). Slider: position (metres). Others: 0.
 JJ_API float jj_joint_value(int64_t joint);
+
+/* ---- Ragdolls ----------------------------------------------------------- */
+
+/// Makes a ragdoll of count parts (each after its parent) and adds it to
+/// the world, awake. Each part is a body (jj_ragdoll_body) joined to its
+/// parent by a swing-twist joint; a part does not collide with its parent,
+/// nor with parts it overlaps as made. Returns 0 for a dead world, a part
+/// whose parent is not before it, a missing shape or a layer out of range.
+JJ_API int64_t jj_ragdoll_create(int64_t world, const JJ_RagdollPart* parts,
+                                 int32_t count,
+                                 const JJ_RagdollSettings* settings);
+
+/// Removes a ragdoll and destroys its bodies and joints.
+JJ_API void jj_ragdoll_destroy(int64_t ragdoll);
+
+/// Whether ragdoll is alive.
+JJ_API bool jj_ragdoll_valid(int64_t ragdoll);
+
+/// How many parts it has; 0 for a dead handle.
+JJ_API int32_t jj_ragdoll_part_count(int64_t ragdoll);
+
+/// Part part's body (its handle, as jj_body_create's); 0 when out of
+/// range. jj_body_destroy leaves a ragdoll's bodies alone.
+JJ_API int64_t jj_ragdoll_body(int64_t ragdoll, int32_t part);
+
+/// Moves every part at once to transforms (seven floats a part: position,
+/// then rotation x y z w), and sets its velocities from velocities (six a
+/// part: linear, then angular) or to 0 when velocities is null. Wakes it.
+JJ_API void jj_ragdoll_set_pose(int64_t ragdoll, const float* transforms,
+                                const float* velocities);
+
+/// Every part's position and rotation, seven floats a part, into out.
+/// Returns the parts written.
+JJ_API int32_t jj_ragdoll_read_pose(int64_t ragdoll, float* out,
+                                    int32_t capacity);
+
+/// Sets each part's velocities so it reaches transforms (seven floats a
+/// part) in dt seconds — a ragdoll led by a pose instead of falling.
+JJ_API void jj_ragdoll_drive(int64_t ragdoll, const float* transforms,
+                             float dt);
+
+/// Pushes part part by impulse (N s, three floats) at its centre of mass.
+JJ_API void jj_ragdoll_add_impulse(int64_t ragdoll, int32_t part,
+                                   const float* impulse);
+
+/// How many ragdolls a world holds.
+JJ_API int32_t jj_world_ragdoll_count(int64_t world);
 
 /* ---- Characters (Jolt CharacterVirtual) --------------------------------- */
 

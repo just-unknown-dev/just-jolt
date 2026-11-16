@@ -5,7 +5,7 @@
 ```yaml
 # The app's pubspec.yaml
 dependencies:
-  just_jolt: ^0.2.0
+  just_jolt: ^0.3.0
 
 hooks:
   user_defines:

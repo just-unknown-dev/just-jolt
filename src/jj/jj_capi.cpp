@@ -158,7 +158,12 @@ class JjIgnoreBody final : public BodyFilter {
 // generation is bumped each time its slot is reused, and an entry's sequence
 // each time its index is.
 
-enum HandleType : uint32 { kBodyHandle = 1, kJointHandle = 2, kCharacterHandle = 3 };
+enum HandleType : uint32 {
+  kRagdollHandle = 0,
+  kBodyHandle = 1,
+  kJointHandle = 2,
+  kCharacterHandle = 3,
+};
 constexpr uint32 kGenMask = 0x3FFF;
 constexpr uint32 kIndexBits = 20;
 constexpr uint32 kIndexMask = (1u << kIndexBits) - 1;
@@ -203,6 +208,12 @@ struct JjJoint {
   BodyID a;
   BodyID b;  // invalid when fixed to the world
   int32_t kind = 0;
+  uint32 seq = 0;
+};
+
+struct JjRagdoll {
+  Ref<RagdollSettings> settings;
+  Ref<Ragdoll> ragdoll;
   uint32 seq = 0;
 };
 
@@ -262,6 +273,9 @@ struct JjWorld {
   std::vector<uint32> characterSeq;
   std::vector<JjJoint*> joints;  // index; null when free
   std::vector<uint32> jointSeq;
+  std::vector<JjRagdoll*> ragdolls;  // index; null when free
+  std::vector<uint32> ragdollSeq;
+  CollisionGroup::GroupID nextGroup = 1;  // each ragdoll's own
   BodyIDVector scratchIds;
 
   uint32 tag(HandleType type) const { return objectTag(slot, gen, type); }
@@ -520,6 +534,39 @@ static uint32 freeIndex(std::vector<T*>& list, std::vector<uint32>& seqs) {
   return i;
 }
 
+static JjRagdoll* findRagdoll(int64_t handle, JjWorld** world, uint32* index) {
+  uint32 low = 0;
+  JjWorld* w = findOwner(handle, kRagdollHandle, &low);
+  if (w == nullptr) return nullptr;
+  uint32 i = low & kIndexMask;
+  if (i >= w->ragdolls.size()) return nullptr;
+  JjRagdoll* r = w->ragdolls[i];
+  if (r == nullptr || r->seq != (low >> kIndexBits)) return nullptr;
+  *world = w;
+  if (index != nullptr) *index = i;
+  return r;
+}
+
+/// Whether body id is a part of one of w's ragdolls.
+static bool isRagdollPart(JjWorld* w, BodyID id) {
+  for (JjRagdoll* r : w->ragdolls) {
+    if (r == nullptr) continue;
+    for (uint32 p = 0; p < r->ragdoll->GetBodyCount(); p++) {
+      if (r->ragdoll->GetBodyID(int(p)) == id) return true;
+    }
+  }
+  return false;
+}
+
+static void removeRagdoll(JjWorld* w, uint32 index) {
+  JjRagdoll* r = w->ragdolls[index];
+  if (r == nullptr) return;
+  r->ragdoll->RemoveFromPhysicsSystem();
+  w->ragdolls[index] = nullptr;
+  w->ragdollSeq[index] = (w->ragdollSeq[index] + 1) & kSeqMask;
+  delete r;  // the Ragdoll destroys its bodies; its constraints go with it
+}
+
 static void removeJoint(JjWorld* w, uint32 index) {
   JjJoint* j = w->joints[index];
   if (j == nullptr) return;
@@ -546,6 +593,7 @@ static void destroyWorld(JjWorld* w) {
   w->system->SetBodyActivationListener(nullptr);
   for (uint32 i = 0; i < w->characters.size(); i++) removeCharacter(w, i);
   for (uint32 i = 0; i < w->joints.size(); i++) removeJoint(w, i);
+  for (uint32 i = 0; i < w->ragdolls.size(); i++) removeRagdoll(w, i);
 
   BodyInterface& bodies = w->system->GetBodyInterfaceNoLock();
   BodyIDVector ids;
@@ -1091,6 +1139,8 @@ void jj_body_destroy(int64_t body) {
   JjWorld* w = nullptr;
   BodyID id;
   if (!findBody(body, &w, &id)) return;
+  // A ragdoll's part goes with its ragdoll, never alone.
+  if (isRagdollPart(w, id)) return;
   // Its joints first: a joint must never outlive a body it holds.
   for (uint32 i = 0; i < w->joints.size(); i++) {
     JjJoint* j = w->joints[i];
@@ -1568,6 +1618,182 @@ int32_t jj_character_contacts(int64_t character, JJ_CharacterContact* out,
     o.isSensor = k.mIsSensorB;
     o.hadCollision = k.mHadCollision;
   }
+  return n;
+}
+
+/* ---- Ragdolls ----------------------------------------------------------- */
+
+int64_t jj_ragdoll_create(int64_t world, const JJ_RagdollPart* parts,
+                          int32_t count, const JJ_RagdollSettings* s) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  commitStack();
+  JjWorld* w = findWorld(world);
+  if (w == nullptr || parts == nullptr || s == nullptr || count <= 0) return 0;
+  if (s->layer < 0 || s->layer >= JJ_LAYER_COUNT) return 0;
+  for (int32_t i = 0; i < count; i++) {
+    if (parts[i].shape == nullptr) return 0;
+    if (parts[i].parent >= i || (i > 0 && parts[i].parent < 0)) return 0;
+  }
+
+  Ref<Skeleton> skeleton = new Skeleton;
+  Ref<RagdollSettings> settings = new RagdollSettings;
+  settings->mSkeleton = skeleton;
+  settings->mParts.resize(size_t(count));
+  for (int32_t i = 0; i < count; i++) {
+    const JJ_RagdollPart& p = parts[i];
+    skeleton->AddJoint(String("part ") + std::to_string(i).c_str(), p.parent);
+    RagdollSettings::Part& part = settings->mParts[size_t(i)];
+    const Shape* shape = reinterpret_cast<const Shape*>(p.shape);
+    part.SetShape(shape);
+    part.mPosition = rvec3(p.position);
+    part.mRotation = quat(p.rotation);
+    part.mMotionType = EMotionType::Dynamic;
+    part.mObjectLayer = objectLayer(kMoving, uint32(s->layer));
+    part.mMotionQuality = s->motionQuality == 1 ? EMotionQuality::LinearCast
+                                                : EMotionQuality::Discrete;
+    part.mFriction = s->friction;
+    part.mRestitution = s->restitution;
+    part.mLinearDamping = s->linearDamping;
+    part.mAngularDamping = s->angularDamping;
+    part.mGravityFactor = s->gravityFactor;
+    part.mUserData = s->userData;
+    if (p.mass > 0) {
+      part.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+      part.mMassPropertiesOverride.mMass = p.mass;
+    }
+    if (p.parent >= 0) {
+      Ref<SwingTwistConstraintSettings> c = new SwingTwistConstraintSettings;
+      c->mSpace = EConstraintSpace::WorldSpace;
+      c->mPosition1 = c->mPosition2 = rvec3(p.pivot);
+      Vec3 twist = vec3(p.twistAxis);
+      Vec3 plane = vec3(p.planeAxis);
+      twist = twist.LengthSq() > 1.0e-12f ? twist.Normalized() : Vec3::sAxisY();
+      plane = plane - twist * plane.Dot(twist);
+      plane = plane.LengthSq() > 1.0e-12f ? plane.Normalized() : twist.GetNormalizedPerpendicular();
+      c->mTwistAxis1 = c->mTwistAxis2 = twist;
+      c->mPlaneAxis1 = c->mPlaneAxis2 = plane;
+      c->mNormalHalfConeAngle = p.normalHalfCone;
+      c->mPlaneHalfConeAngle = p.planeHalfCone;
+      c->mTwistMinAngle = p.twistMin;
+      c->mTwistMaxAngle = p.twistMax;
+      c->mMaxFrictionTorque = p.maxFrictionTorque;
+      part.mToParent = c;
+    }
+  }
+  settings->Stabilize();
+  settings->DisableParentChildCollisions();
+  settings->CalculateBodyIndexToConstraintIndex();
+  settings->CalculateConstraintIndexToBodyIdxPair();
+
+  Ragdoll* made = settings->CreateRagdoll(w->nextGroup++, s->userData, w->system);
+  if (made == nullptr) return 0;
+  JjRagdoll* r = new JjRagdoll();
+  r->settings = settings;
+  r->ragdoll = made;
+  r->ragdoll->AddToPhysicsSystem(EActivation::Activate);
+  uint32 i = freeIndex(w->ragdolls, w->ragdollSeq);
+  r->seq = w->ragdollSeq[i];
+  w->ragdolls[i] = r;
+  return objectHandle(w->tag(kRagdollHandle), entryLow(i, r->seq));
+}
+
+void jj_ragdoll_destroy(int64_t ragdoll) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  uint32 i = 0;
+  if (findRagdoll(ragdoll, &w, &i) != nullptr) removeRagdoll(w, i);
+}
+
+bool jj_ragdoll_valid(int64_t ragdoll) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  return findRagdoll(ragdoll, &w, nullptr) != nullptr;
+}
+
+int32_t jj_ragdoll_part_count(int64_t ragdoll) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjRagdoll* r = findRagdoll(ragdoll, &w, nullptr);
+  return r == nullptr ? 0 : int32_t(r->ragdoll->GetBodyCount());
+}
+
+int64_t jj_ragdoll_body(int64_t ragdoll, int32_t part) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjRagdoll* r = findRagdoll(ragdoll, &w, nullptr);
+  if (r == nullptr || part < 0 || part >= int32_t(r->ragdoll->GetBodyCount())) return 0;
+  return w->bodyHandle(r->ragdoll->GetBodyID(part));
+}
+
+void jj_ragdoll_set_pose(int64_t ragdoll, const float* transforms,
+                         const float* velocities) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjRagdoll* r = findRagdoll(ragdoll, &w, nullptr);
+  if (r == nullptr || transforms == nullptr) return;
+  BodyInterface& bodies = w->system->GetBodyInterface();
+  for (int32_t p = 0; p < int32_t(r->ragdoll->GetBodyCount()); p++) {
+    BodyID id = r->ragdoll->GetBodyID(p);
+    const float* t = transforms + p * 7;
+    bodies.SetPositionAndRotation(id, rvec3(t), quat(t + 3), EActivation::Activate);
+    if (velocities != nullptr) {
+      bodies.SetLinearAndAngularVelocity(id, vec3(velocities + p * 6),
+                                         vec3(velocities + p * 6 + 3));
+    } else {
+      bodies.SetLinearAndAngularVelocity(id, Vec3::sZero(), Vec3::sZero());
+    }
+  }
+}
+
+int32_t jj_ragdoll_read_pose(int64_t ragdoll, float* out, int32_t capacity) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjRagdoll* r = findRagdoll(ragdoll, &w, nullptr);
+  if (r == nullptr || out == nullptr) return 0;
+  const BodyInterface& bodies = w->system->GetBodyInterfaceNoLock();
+  int32_t n = int32_t(r->ragdoll->GetBodyCount());
+  if (n > capacity) n = capacity;
+  for (int32_t p = 0; p < n; p++) {
+    RVec3 position;
+    Quat rotation;
+    bodies.GetPositionAndRotation(r->ragdoll->GetBodyID(p), position, rotation);
+    float* o = out + p * 7;
+    putR3(o, position);
+    o[3] = rotation.GetX();
+    o[4] = rotation.GetY();
+    o[5] = rotation.GetZ();
+    o[6] = rotation.GetW();
+  }
+  return n;
+}
+
+void jj_ragdoll_drive(int64_t ragdoll, const float* transforms, float dt) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjRagdoll* r = findRagdoll(ragdoll, &w, nullptr);
+  if (r == nullptr || transforms == nullptr || !(dt > 0)) return;
+  BodyInterface& bodies = w->system->GetBodyInterface();
+  for (int32_t p = 0; p < int32_t(r->ragdoll->GetBodyCount()); p++) {
+    const float* t = transforms + p * 7;
+    bodies.MoveKinematic(r->ragdoll->GetBodyID(p), rvec3(t), quat(t + 3), dt);
+  }
+}
+
+void jj_ragdoll_add_impulse(int64_t ragdoll, int32_t part, const float* impulse) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjRagdoll* r = findRagdoll(ragdoll, &w, nullptr);
+  if (r == nullptr || impulse == nullptr) return;
+  if (part < 0 || part >= int32_t(r->ragdoll->GetBodyCount())) return;
+  w->system->GetBodyInterface().AddImpulse(r->ragdoll->GetBodyID(part), vec3(impulse));
+}
+
+int32_t jj_world_ragdoll_count(int64_t world) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = findWorld(world);
+  if (w == nullptr) return 0;
+  int32_t n = 0;
+  for (JjRagdoll* r : w->ragdolls) n += r != nullptr ? 1 : 0;
   return n;
 }
 

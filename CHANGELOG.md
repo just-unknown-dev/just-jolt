@@ -1,3 +1,10 @@
+## 0.3.0
+
+### Added
+
+* Ragdolls, Jolt's own (`Ragdoll`): `jj_ragdoll_create(world, parts, count, settings)` makes one from `JJ_RagdollPart`s — each a body with a shape, a place, a mass, and a swing-twist joint to the part it hangs from (pivot, twist and plane axes, two cone half-angles, a twist range, friction) — and `JJ_RagdollSettings` (layer, friction, restitution, damping, gravity, motion quality, user data). A part does not collide with its parent, nor with parts it overlaps as made; each ragdoll has a collision group of its own.
+* `jj_ragdoll_destroy`, `jj_ragdoll_valid`, `jj_ragdoll_part_count`, `jj_ragdoll_body` (each part's body handle), `jj_ragdoll_set_pose` (every part at once, with velocities or at rest), `jj_ragdoll_read_pose`, `jj_ragdoll_drive` (velocities that reach a pose in a step), `jj_ragdoll_add_impulse` and `jj_world_ragdoll_count`. A ragdoll goes with its world, in any order; `jj_body_destroy` leaves a ragdoll's parts alone.
+
 ## 0.2.0
 
 ### Added
