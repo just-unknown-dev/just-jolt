@@ -11,7 +11,7 @@
 //   - transforms read in batches (all moving bodies in one call);
 //   - queries and the character controller, writing into caller-owned
 //     buffers;
-//   - joints, ragdolls, and safe teardown in any order.
+//   - joints, ragdolls, wheeled vehicles, and safe teardown in any order.
 //
 // Handles are int64 and never reused. A world handle packs a slot and a
 // generation; a body, joint or character handle also carries its world's
@@ -93,6 +93,15 @@ extern "C" {
 #define JJ_GROUND_ON_STEEP_GROUND 1
 #define JJ_GROUND_NOT_SUPPORTED 2
 #define JJ_GROUND_IN_AIR 3
+
+/// The most wheels a vehicle has (JJ_VehicleSettings.wheels).
+#define JJ_VEHICLE_MAX_WHEELS 8
+
+/// The most forward gears a vehicle's gearbox has.
+#define JJ_VEHICLE_MAX_GEARS 8
+
+/// Floats per wheel in jj_vehicle_wheel_transforms: px py pz, qx qy qz qw.
+#define JJ_WHEEL_TRANSFORM_FLOATS 7
 
 /// How two bodies' values mix into a contact's (JJ_WorldSettings).
 #define JJ_COMBINE_DEFAULT 0 // Jolt's own rule
@@ -373,6 +382,128 @@ typedef struct JJ_RagdollSettings {
   uint64_t userData;
 } JJ_RagdollSettings;
 
+/// One wheel of a vehicle. Places and directions are in the vehicle body's
+/// own space.
+typedef struct JJ_VehicleWheel {
+  /// Where its suspension is attached.
+  float position[3];
+  /// How far the suspension reaches below position when pushed all the way
+  /// up, and when hanging all the way down (metres, along the vehicle's
+  /// down).
+  float suspensionMinLength;
+  float suspensionMaxLength;
+  /// Extra length on the spring's rest length, pressing the wheel down.
+  float suspensionPreload;
+  /// The spring's frequency (Hz; 1.5 is a soft car) and damping ratio.
+  float suspensionFrequency;
+  float suspensionDamping;
+  /// Its radius and width, metres.
+  float radius;
+  float width;
+  /// How far it steers each way, radians; 0 for a wheel that does not.
+  float maxSteerAngle;
+  /// Whether the engine drives it. A differential joins each pair of wheels
+  /// (0 and 1, 2 and 3, ...) that has a driven wheel.
+  bool driven;
+  /// The most torque its brake and its hand brake put on it, N m.
+  float maxBrakeTorque;
+  float maxHandBrakeTorque;
+  /// Scales the tyre's grip along its rolling direction (traction and
+  /// braking) and across it (cornering); 1 is Jolt's own curve.
+  float longitudinalGrip;
+  float lateralGrip;
+  /// Its moment of inertia (kg m^2; 0 picks 0.9) and how fast its spin
+  /// dies away by itself.
+  float inertia;
+  float angularDamping;
+} JJ_VehicleWheel;
+
+/// How a wheeled vehicle (Jolt's VehicleConstraint with a
+/// WheeledVehicleController) is made on a dynamic body.
+typedef struct JJ_VehicleSettings {
+  /// The vehicle's up and forward, in its body's own space; normalised by
+  /// the layer. Its right is forward x up.
+  float up[3];
+  float forward[3];
+  /// How far it may pitch or roll from the world's up before a constraint
+  /// holds it, radians; pi or more leaves it free.
+  float maxPitchRollAngle;
+  /// Moves the body's centre of mass by this much (body space) while it is
+  /// a vehicle: lower is steadier. Its mass stays what it was.
+  float centerOfMassOffset[3];
+  /// The steepest ground a wheel stands on, radians from the world's up
+  /// (against gravity); steeper is a wall, which the wheels pass over. 0
+  /// picks 55 degrees.
+  float maxSlopeAngle;
+  /// The engine: the most torque it makes (N m), its idle and redline
+  /// (rpm), its inertia (kg m^2) and how fast its spin dies away.
+  float engineMaxTorque;
+  float engineMinRpm;
+  float engineMaxRpm;
+  float engineInertia;
+  float engineAngularDamping;
+  /// The gearbox, shifting by itself: gearCount forward ratios (1 to
+  /// JJ_VEHICLE_MAX_GEARS, first gear first), one reverse ratio (below 0),
+  /// and the rpm it shifts up and down at.
+  int32_t gearCount;
+  float gearRatios[JJ_VEHICLE_MAX_GEARS];
+  float reverseGearRatio;
+  float shiftUpRpm;
+  float shiftDownRpm;
+  /// Seconds a shift takes, and the clutch's strength.
+  float switchTime;
+  float clutchStrength;
+  /// The differentials' ratio, and how far one wheel of a pair may outspin
+  /// the other (max / min wheel speed) before torque goes to the slower.
+  float differentialRatio;
+  float limitedSlipRatio;
+  /// Each anti-roll bar's stiffness (N/m), one per pair of wheels; 0 for
+  /// none.
+  float antiRollStiffness;
+  /// How many wheels (1 to JJ_VEHICLE_MAX_WHEELS), in left-right pairs:
+  /// 0 left and 1 right, 2 left and 3 right, ...
+  int32_t wheelCount;
+  JJ_VehicleWheel wheels[JJ_VEHICLE_MAX_WHEELS];
+} JJ_VehicleSettings;
+
+/// What a vehicle is doing after a step.
+typedef struct JJ_VehicleState {
+  /// Its speed along its own forward, m/s (below 0 when reversing).
+  float forwardSpeed;
+  /// The engine's rpm, the gear (0 neutral, below 0 reverse) and the
+  /// clutch's grip (0-1).
+  float rpm;
+  int32_t gear;
+  float clutch;
+  /// How many wheels touch the ground.
+  int32_t wheelsOnGround;
+  /// Whether its body is awake.
+  bool awake;
+} JJ_VehicleState;
+
+/// One wheel after a step.
+typedef struct JJ_WheelState {
+  /// Whether it touches something, what (a body handle, or 0) and where.
+  bool hasContact;
+  int64_t contactBody;
+  float contactPoint[3];
+  /// The ground's normal there, pointing away from the ground.
+  float contactNormal[3];
+  /// How long its suspension is, metres.
+  float suspensionLength;
+  /// Its spin (rad/s, above 0 rolling forward), its turn about its axle
+  /// (radians) and how far it is steered (radians, above 0 to the left of
+  /// the vehicle's forward about its up).
+  float angularVelocity;
+  float rotationAngle;
+  float steerAngle;
+  /// How much it slips: along its rolling direction (the ground's and the
+  /// tyre's speeds apart, relative to the ground's) and across it
+  /// (radians).
+  float longitudinalSlip;
+  float lateralSlip;
+} JJ_WheelState;
+
 /* ---- Library ------------------------------------------------------------ */
 
 /// Jolt's version as (major << 16) | (minor << 8) | patch.
@@ -575,6 +706,55 @@ JJ_API void jj_ragdoll_add_impulse(int64_t ragdoll, int32_t part,
 
 /// How many ragdolls a world holds.
 JJ_API int32_t jj_world_ragdoll_count(int64_t world);
+
+/* ---- Vehicles (Jolt VehicleConstraint, wheeled) ------------------------- */
+
+/// Makes body (a dynamic body) a wheeled vehicle: its wheels ride on
+/// suspension, cast as cylinders against what its layer collides with
+/// (sensors passed over), and an engine, a gearbox and differentials drive
+/// them. Returns 0 for a dead or non-dynamic body, a body that is a vehicle
+/// already, or settings out of range (no wheels, too many, no gears).
+/// A vehicle goes with its body (jj_body_destroy) and its world.
+JJ_API int64_t jj_vehicle_create(int64_t body, const JJ_VehicleSettings* settings);
+
+/// Removes a vehicle, leaving its body as it was before (its own centre of
+/// mass back).
+JJ_API void jj_vehicle_destroy(int64_t vehicle);
+
+/// Whether vehicle is alive.
+JJ_API bool jj_vehicle_valid(int64_t vehicle);
+
+/// The vehicle's body; 0 for a dead handle.
+JJ_API int64_t jj_vehicle_body(int64_t vehicle);
+
+/// How many wheels it has; 0 for a dead handle.
+JJ_API int32_t jj_vehicle_wheel_count(int64_t vehicle);
+
+/// The driver's input for the next steps: forward -1 to 1 (below 0 drives
+/// backwards; the gearbox picks reverse), right -1 to 1 (steering), brake
+/// and handBrake 0 to 1. Any input wakes the body.
+JJ_API void jj_vehicle_set_input(int64_t vehicle, float forward, float right,
+                                 float brake, float handBrake);
+
+/// Reads the vehicle into out, and up to capacity wheels into wheels (may
+/// be null). Returns the wheels written; 0 for a dead handle.
+JJ_API int32_t jj_vehicle_state(int64_t vehicle, JJ_VehicleState* out,
+                                JJ_WheelState* wheels, int32_t capacity);
+
+/// Each wheel's place in the world, JJ_WHEEL_TRANSFORM_FLOATS floats a
+/// wheel (position, then rotation x y z w), for drawing it: a wheel model
+/// made in the vehicle body's own axes (its axle along the vehicle's right)
+/// lands where the wheel is, turned by its steering and its roll. Returns
+/// the wheels written.
+JJ_API int32_t jj_vehicle_wheel_transforms(int64_t vehicle, float* out,
+                                           int32_t capacity);
+
+/// Stops the engine and the wheels spinning (idle rpm, first gear, no
+/// spin, no input): for a vehicle put back on the road.
+JJ_API void jj_vehicle_reset(int64_t vehicle);
+
+/// How many vehicles a world holds.
+JJ_API int32_t jj_world_vehicle_count(int64_t world);
 
 /* ---- Characters (Jolt CharacterVirtual) --------------------------------- */
 

@@ -1,11 +1,11 @@
 # Just Jolt
 
-[Jolt Physics](https://github.com/jrouwe/JoltPhysics) v5.6.0 for Dart. Jolt is reached through the [joltc](https://github.com/amerkoleci/joltc) C API and a small C layer of our own (`src/jj/`) that gives Dart what joltc cannot: batched reads, events buffered off Jolt's worker threads, queries into caller buffers, characters and joints. Everything is compiled from source by the package's build hook. Plain Dart: it works in Flutter apps and Dart programs alike, and depends on no engine.
+[Jolt Physics](https://github.com/jrouwe/JoltPhysics) v5.6.0 for Dart. Jolt is reached through the [joltc](https://github.com/amerkoleci/joltc) C API and a small C layer of our own (`src/jj/`) that gives Dart what joltc cannot: batched reads, events buffered off Jolt's worker threads, queries into caller buffers, characters, joints, ragdolls and wheeled vehicles. Everything is compiled from source by the package's build hook. Plain Dart: it works in Flutter apps and Dart programs alike, and depends on no engine.
 
 ```yaml
 # The app's pubspec.yaml
 dependencies:
-  just_jolt: ^0.3.0
+  just_jolt: ^0.4.0
 
 hooks:
   user_defines:

@@ -2295,6 +2295,89 @@ external void jj_ragdoll_add_impulse(
 @ffi.Native<ffi.Int32 Function(ffi.Int64)>(isLeaf: true)
 external int jj_world_ragdoll_count(int world);
 
+/// Makes body (a dynamic body) a wheeled vehicle: its wheels ride on
+/// suspension, cast as cylinders against what its layer collides with
+/// (sensors passed over), and an engine, a gearbox and differentials drive
+/// them. Returns 0 for a dead or non-dynamic body, a body that is a vehicle
+/// already, or settings out of range (no wheels, too many, no gears).
+/// A vehicle goes with its body (jj_body_destroy) and its world.
+@ffi.Native<ffi.Int64 Function(ffi.Int64, ffi.Pointer<JJ_VehicleSettings>)>()
+external int jj_vehicle_create(
+  int body,
+  ffi.Pointer<JJ_VehicleSettings> settings,
+);
+
+/// Removes a vehicle, leaving its body as it was before (its own centre of
+/// mass back).
+@ffi.Native<ffi.Void Function(ffi.Int64)>()
+external void jj_vehicle_destroy(int vehicle);
+
+/// Whether vehicle is alive.
+@ffi.Native<ffi.Bool Function(ffi.Int64)>(isLeaf: true)
+external bool jj_vehicle_valid(int vehicle);
+
+/// The vehicle's body; 0 for a dead handle.
+@ffi.Native<ffi.Int64 Function(ffi.Int64)>(isLeaf: true)
+external int jj_vehicle_body(int vehicle);
+
+/// How many wheels it has; 0 for a dead handle.
+@ffi.Native<ffi.Int32 Function(ffi.Int64)>(isLeaf: true)
+external int jj_vehicle_wheel_count(int vehicle);
+
+/// The driver's input for the next steps: forward -1 to 1 (below 0 drives
+/// backwards; the gearbox picks reverse), right -1 to 1 (steering), brake
+/// and handBrake 0 to 1. Any input wakes the body.
+@ffi.Native<
+  ffi.Void Function(ffi.Int64, ffi.Float, ffi.Float, ffi.Float, ffi.Float)
+>(isLeaf: true)
+external void jj_vehicle_set_input(
+  int vehicle,
+  double forward,
+  double right,
+  double brake,
+  double handBrake,
+);
+
+/// Reads the vehicle into out, and up to capacity wheels into wheels (may
+/// be null). Returns the wheels written; 0 for a dead handle.
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Int64,
+    ffi.Pointer<JJ_VehicleState>,
+    ffi.Pointer<JJ_WheelState>,
+    ffi.Int32,
+  )
+>(isLeaf: true)
+external int jj_vehicle_state(
+  int vehicle,
+  ffi.Pointer<JJ_VehicleState> out,
+  ffi.Pointer<JJ_WheelState> wheels,
+  int capacity,
+);
+
+/// Each wheel's place in the world, JJ_WHEEL_TRANSFORM_FLOATS floats a
+/// wheel (position, then rotation x y z w), for drawing it: a wheel model
+/// made in the vehicle body's own axes (its axle along the vehicle's right)
+/// lands where the wheel is, turned by its steering and its roll. Returns
+/// the wheels written.
+@ffi.Native<ffi.Int32 Function(ffi.Int64, ffi.Pointer<ffi.Float>, ffi.Int32)>(
+  isLeaf: true,
+)
+external int jj_vehicle_wheel_transforms(
+  int vehicle,
+  ffi.Pointer<ffi.Float> out,
+  int capacity,
+);
+
+/// Stops the engine and the wheels spinning (idle rpm, first gear, no
+/// spin, no input): for a vehicle put back on the road.
+@ffi.Native<ffi.Void Function(ffi.Int64)>(isLeaf: true)
+external void jj_vehicle_reset(int vehicle);
+
+/// How many vehicles a world holds.
+@ffi.Native<ffi.Int32 Function(ffi.Int64)>(isLeaf: true)
+external int jj_world_vehicle_count(int world);
+
 /// Makes a character with its feet at position (three floats). Returns 0
 /// for a dead world, a layer out of range, a radius that is not above 0,
 /// or a negative halfHeight.
@@ -3413,6 +3496,232 @@ final class JJ_RagdollSettings extends ffi.Struct {
   external int userData;
 }
 
+/// One wheel of a vehicle. Places and directions are in the vehicle body's
+/// own space.
+final class JJ_VehicleWheel extends ffi.Struct {
+  /// Where its suspension is attached.
+  @ffi.Array.multi([3])
+  external ffi.Array<ffi.Float> position;
+
+  /// How far the suspension reaches below position when pushed all the way
+  /// up, and when hanging all the way down (metres, along the vehicle's
+  /// down).
+  @ffi.Float()
+  external double suspensionMinLength;
+
+  @ffi.Float()
+  external double suspensionMaxLength;
+
+  /// Extra length on the spring's rest length, pressing the wheel down.
+  @ffi.Float()
+  external double suspensionPreload;
+
+  /// The spring's frequency (Hz; 1.5 is a soft car) and damping ratio.
+  @ffi.Float()
+  external double suspensionFrequency;
+
+  @ffi.Float()
+  external double suspensionDamping;
+
+  /// Its radius and width, metres.
+  @ffi.Float()
+  external double radius;
+
+  @ffi.Float()
+  external double width;
+
+  /// How far it steers each way, radians; 0 for a wheel that does not.
+  @ffi.Float()
+  external double maxSteerAngle;
+
+  /// Whether the engine drives it. A differential joins each pair of wheels
+  /// (0 and 1, 2 and 3, ...) that has a driven wheel.
+  @ffi.Bool()
+  external bool driven;
+
+  /// The most torque its brake and its hand brake put on it, N m.
+  @ffi.Float()
+  external double maxBrakeTorque;
+
+  @ffi.Float()
+  external double maxHandBrakeTorque;
+
+  /// Scales the tyre's grip along its rolling direction (traction and
+  /// braking) and across it (cornering); 1 is Jolt's own curve.
+  @ffi.Float()
+  external double longitudinalGrip;
+
+  @ffi.Float()
+  external double lateralGrip;
+
+  /// Its moment of inertia (kg m^2; 0 picks 0.9) and how fast its spin
+  /// dies away by itself.
+  @ffi.Float()
+  external double inertia;
+
+  @ffi.Float()
+  external double angularDamping;
+}
+
+/// How a wheeled vehicle (Jolt's VehicleConstraint with a
+/// WheeledVehicleController) is made on a dynamic body.
+final class JJ_VehicleSettings extends ffi.Struct {
+  /// The vehicle's up and forward, in its body's own space; normalised by
+  /// the layer. Its right is forward x up.
+  @ffi.Array.multi([3])
+  external ffi.Array<ffi.Float> up;
+
+  @ffi.Array.multi([3])
+  external ffi.Array<ffi.Float> forward;
+
+  /// How far it may pitch or roll from the world's up before a constraint
+  /// holds it, radians; pi or more leaves it free.
+  @ffi.Float()
+  external double maxPitchRollAngle;
+
+  /// Moves the body's centre of mass by this much (body space) while it is
+  /// a vehicle: lower is steadier. Its mass stays what it was.
+  @ffi.Array.multi([3])
+  external ffi.Array<ffi.Float> centerOfMassOffset;
+
+  /// The steepest ground a wheel stands on, radians from the world's up
+  /// (against gravity); steeper is a wall, which the wheels pass over. 0
+  /// picks 55 degrees.
+  @ffi.Float()
+  external double maxSlopeAngle;
+
+  /// The engine: the most torque it makes (N m), its idle and redline
+  /// (rpm), its inertia (kg m^2) and how fast its spin dies away.
+  @ffi.Float()
+  external double engineMaxTorque;
+
+  @ffi.Float()
+  external double engineMinRpm;
+
+  @ffi.Float()
+  external double engineMaxRpm;
+
+  @ffi.Float()
+  external double engineInertia;
+
+  @ffi.Float()
+  external double engineAngularDamping;
+
+  /// The gearbox, shifting by itself: gearCount forward ratios (1 to
+  /// JJ_VEHICLE_MAX_GEARS, first gear first), one reverse ratio (below 0),
+  /// and the rpm it shifts up and down at.
+  @ffi.Int32()
+  external int gearCount;
+
+  @ffi.Array.multi([8])
+  external ffi.Array<ffi.Float> gearRatios;
+
+  @ffi.Float()
+  external double reverseGearRatio;
+
+  @ffi.Float()
+  external double shiftUpRpm;
+
+  @ffi.Float()
+  external double shiftDownRpm;
+
+  /// Seconds a shift takes, and the clutch's strength.
+  @ffi.Float()
+  external double switchTime;
+
+  @ffi.Float()
+  external double clutchStrength;
+
+  /// The differentials' ratio, and how far one wheel of a pair may outspin
+  /// the other (max / min wheel speed) before torque goes to the slower.
+  @ffi.Float()
+  external double differentialRatio;
+
+  @ffi.Float()
+  external double limitedSlipRatio;
+
+  /// Each anti-roll bar's stiffness (N/m), one per pair of wheels; 0 for
+  /// none.
+  @ffi.Float()
+  external double antiRollStiffness;
+
+  /// How many wheels (1 to JJ_VEHICLE_MAX_WHEELS), in left-right pairs:
+  /// 0 left and 1 right, 2 left and 3 right, ...
+  @ffi.Int32()
+  external int wheelCount;
+
+  @ffi.Array.multi([8])
+  external ffi.Array<JJ_VehicleWheel> wheels;
+}
+
+/// What a vehicle is doing after a step.
+final class JJ_VehicleState extends ffi.Struct {
+  /// Its speed along its own forward, m/s (below 0 when reversing).
+  @ffi.Float()
+  external double forwardSpeed;
+
+  /// The engine's rpm, the gear (0 neutral, below 0 reverse) and the
+  /// clutch's grip (0-1).
+  @ffi.Float()
+  external double rpm;
+
+  @ffi.Int32()
+  external int gear;
+
+  @ffi.Float()
+  external double clutch;
+
+  /// How many wheels touch the ground.
+  @ffi.Int32()
+  external int wheelsOnGround;
+
+  /// Whether its body is awake.
+  @ffi.Bool()
+  external bool awake;
+}
+
+/// One wheel after a step.
+final class JJ_WheelState extends ffi.Struct {
+  /// Whether it touches something, what (a body handle, or 0) and where.
+  @ffi.Bool()
+  external bool hasContact;
+
+  @ffi.Int64()
+  external int contactBody;
+
+  @ffi.Array.multi([3])
+  external ffi.Array<ffi.Float> contactPoint;
+
+  /// The ground's normal there, pointing away from the ground.
+  @ffi.Array.multi([3])
+  external ffi.Array<ffi.Float> contactNormal;
+
+  /// How long its suspension is, metres.
+  @ffi.Float()
+  external double suspensionLength;
+
+  /// Its spin (rad/s, above 0 rolling forward), its turn about its axle
+  /// (radians) and how far it is steered (radians, above 0 to the left of
+  /// the vehicle's forward about its up).
+  @ffi.Float()
+  external double angularVelocity;
+
+  @ffi.Float()
+  external double rotationAngle;
+
+  @ffi.Float()
+  external double steerAngle;
+
+  /// How much it slips: along its rolling direction (the ground's and the
+  /// tyre's speeds apart, relative to the ground's) and across it
+  /// (radians).
+  @ffi.Float()
+  external double longitudinalSlip;
+
+  @ffi.Float()
+  external double lateralSlip;
+}
+
 const int JJ_LAYER_COUNT = 16;
 
 const int JJ_TRANSFORM_FLOATS = 14;
@@ -3470,6 +3779,12 @@ const int JJ_GROUND_ON_STEEP_GROUND = 1;
 const int JJ_GROUND_NOT_SUPPORTED = 2;
 
 const int JJ_GROUND_IN_AIR = 3;
+
+const int JJ_VEHICLE_MAX_WHEELS = 8;
+
+const int JJ_VEHICLE_MAX_GEARS = 8;
+
+const int JJ_WHEEL_TRANSFORM_FLOATS = 7;
 
 const int JJ_COMBINE_DEFAULT = 0;
 

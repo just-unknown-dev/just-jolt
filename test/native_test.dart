@@ -1,5 +1,6 @@
 // The native layer on its own: Jolt builds and initialises, and worlds,
-// bodies, joints, characters and ragdolls can be torn down in any order. Ported from
+// bodies, joints, characters, ragdolls and vehicles can be torn down in
+// any order. Ported from
 // just_physics_engine's Box2D teardown cases: a hot restart finalizes
 // everything at once, in whatever order the GC finds it, so a world can go
 // before its own bodies. If one of these regresses the test runner crashes
@@ -123,6 +124,107 @@ double _gap(List<double> pose, int a, int b) => math.sqrt(
       math.pow(pose[a * 7 + 1] - pose[b * 7 + 1], 2) +
       math.pow(pose[a * 7 + 2] - pose[b * 7 + 2], 2),
 );
+
+/// A ground of 200 m x 200 m whose top is at y = 0 (+Y is down).
+int _ground(Arena arena, int world) {
+  final half = arena<JPH_Vec3>();
+  half.ref
+    ..x = 100
+    ..y = 0.5
+    ..z = 100;
+  final settings = JPH_BoxShapeSettings_Create(half, 0.05);
+  final shape = JPH_BoxShapeSettings_CreateShape(settings).cast<JPH_Shape>();
+  JPH_ShapeSettings_Destroy(settings.cast());
+  final s = arena<JJ_BodySettings>();
+  s.ref
+    ..position[1] = 0.5
+    ..rotation[3] = 1
+    ..motionType = JJ_MOTION_STATIC
+    ..friction = 1;
+  final ground = jj_body_create(world, shape, s);
+  jj_shape_release(shape.cast());
+  return ground;
+}
+
+/// A 1200 kg car body, 1.8 x 0.5 x 4 m, its middle [height] m above the
+/// ground.
+int _carBody(Arena arena, int world, {int motion = JJ_MOTION_DYNAMIC, double height = 1}) {
+  final half = arena<JPH_Vec3>();
+  half.ref
+    ..x = 0.9
+    ..y = 0.25
+    ..z = 2;
+  final settings = JPH_BoxShapeSettings_Create(half, 0.05);
+  final shape = JPH_BoxShapeSettings_CreateShape(settings).cast<JPH_Shape>();
+  JPH_ShapeSettings_Destroy(settings.cast());
+  final s = arena<JJ_BodySettings>();
+  s.ref
+    ..position[1] = -height
+    ..rotation[3] = 1
+    ..motionType = motion
+    ..friction = 0.5
+    ..gravityFactor = 1
+    ..linearDamping = 0.05
+    ..angularDamping = 0.05
+    ..mass = 1200
+    ..allowSleeping = true;
+  final body = jj_body_create(world, shape, s);
+  jj_shape_release(shape.cast());
+  return body;
+}
+
+/// Four wheels on [body], front first; it faces -Z with -Y up, so its
+/// right is -X.
+int _vehicle(Arena arena, int body, {double comY = 0}) {
+  final s = arena<JJ_VehicleSettings>();
+  s.ref
+    ..up[1] = -1
+    ..forward[2] = -1
+    ..maxPitchRollAngle = 1
+    ..centerOfMassOffset[1] = comY
+    ..engineMaxTorque = 500
+    ..engineMinRpm = 1000
+    ..engineMaxRpm = 6000
+    ..gearCount = 5
+    ..reverseGearRatio = -2.9
+    ..differentialRatio = 3.42
+    ..antiRollStiffness = 1000
+    ..wheelCount = 4;
+  const ratios = [2.66, 1.78, 1.3, 1.0, 0.74];
+  for (var g = 0; g < ratios.length; g++) {
+    s.ref.gearRatios[g] = ratios[g];
+  }
+  for (var i = 0; i < 4; i++) {
+    final front = i < 2;
+    final left = i.isEven;
+    final w = s.ref.wheels[i];
+    w
+      ..position[0] = left ? 0.9 : -0.9
+      ..position[1] = 0
+      ..position[2] = front ? -1.4 : 1.4
+      ..suspensionMinLength = 0.3
+      ..suspensionMaxLength = 0.5
+      ..suspensionFrequency = 1.5
+      ..suspensionDamping = 0.5
+      ..radius = 0.35
+      ..width = 0.25
+      ..maxSteerAngle = front ? 0.6 : 0
+      ..driven = !front
+      ..maxBrakeTorque = 1500
+      ..maxHandBrakeTorque = front ? 0 : 4000
+      ..longitudinalGrip = 1
+      ..lateralGrip = 1
+      ..angularDamping = 0.2;
+  }
+  return jj_vehicle_create(body, s);
+}
+
+List<double> _place(Arena arena, int world, int body) {
+  final ids = arena<Int64>()..value = body;
+  final out = arena<Float>(JJ_TRANSFORM_FLOATS);
+  jj_get_transforms(world, ids, 1, out);
+  return [for (var i = 0; i < JJ_TRANSFORM_FLOATS; i++) out[i]];
+}
 
 void main() {
   setUpAll(() => expect(jj_init(-1), isTrue));
@@ -568,6 +670,230 @@ void main() {
         final s = arena<JJ_RagdollSettings>();
         expect(jj_ragdoll_create(world, parts, 2, s), 0);
         jj_shape_release(shape.cast());
+      });
+    });
+  });
+
+  group('vehicles', () {
+    test('it settles on its wheels and drives forward', () {
+      using((arena) {
+        final world = _world(arena);
+        _ground(arena, world);
+        final body = _carBody(arena, world);
+        final vehicle = _vehicle(arena, body);
+        expect(vehicle, isNot(0));
+        expect(jj_vehicle_valid(vehicle), isTrue);
+        expect(jj_vehicle_body(vehicle), body);
+        expect(jj_vehicle_wheel_count(vehicle), 4);
+        expect(jj_world_vehicle_count(world), 1);
+        for (var i = 0; i < 90; i++) {
+          jj_world_step(world, _dt, 1);
+        }
+        final state = arena<JJ_VehicleState>();
+        final wheels = arena<JJ_WheelState>(4);
+        expect(jj_vehicle_state(vehicle, state, wheels, 4), 4);
+        expect(state.ref.wheelsOnGround, 4);
+        for (var i = 0; i < 4; i++) {
+          expect(wheels[i].hasContact, isTrue);
+          expect(wheels[i].contactNormal[1], lessThan(-0.9), reason: 'up');
+        }
+        final start = _place(arena, world, body);
+        expect(start[1], inInclusiveRange(-1.2, -0.3), reason: 'on its wheels');
+
+        for (var i = 0; i < 180; i++) {
+          jj_vehicle_set_input(vehicle, 1, 0, 0, 0);
+          jj_world_step(world, _dt, 1);
+        }
+        jj_vehicle_state(vehicle, state, wheels, 4);
+        expect(state.ref.forwardSpeed, greaterThan(5));
+        expect(state.ref.gear, greaterThanOrEqualTo(1));
+        expect(state.ref.rpm, greaterThan(1000));
+        expect(wheels[2].angularVelocity, greaterThan(0), reason: 'rolling');
+        final now = _place(arena, world, body);
+        expect(now[2], lessThan(start[2] - 5), reason: 'forward is -Z');
+        expect((now[0] - start[0]).abs(), lessThan(1), reason: 'straight');
+      });
+    });
+
+    test('its wheels never stand on another vehicle', () {
+      using((arena) {
+        final world = _world(arena);
+        _ground(arena, world);
+        // A car, and another just above it: its wheels reach past the
+        // lower car's roof, but a car is not road.
+        final under = _carBody(arena, world);
+        final below = _vehicle(arena, under);
+        expect(below, isNot(0));
+        final vehicle = _vehicle(arena, _carBody(arena, world, height: 2));
+        final state = arena<JJ_VehicleState>();
+        jj_world_step(world, _dt, 1);
+        jj_vehicle_state(vehicle, state, nullptr, 0);
+        expect(state.ref.wheelsOnGround, 0);
+
+        // Its body alone, no longer a vehicle, is ground like any other.
+        jj_vehicle_destroy(below);
+        jj_world_step(world, _dt, 1);
+        jj_vehicle_state(vehicle, state, nullptr, 0);
+        expect(state.ref.wheelsOnGround, 4);
+      });
+    });
+
+    test('steering right turns it to its right', () {
+      using((arena) {
+        final world = _world(arena);
+        _ground(arena, world);
+        final body = _carBody(arena, world);
+        final vehicle = _vehicle(arena, body);
+        for (var i = 0; i < 60; i++) {
+          jj_world_step(world, _dt, 1);
+        }
+        final start = _place(arena, world, body);
+        final wheels = arena<JJ_WheelState>(4);
+        for (var i = 0; i < 150; i++) {
+          jj_vehicle_set_input(vehicle, 0.7, 1, 0, 0);
+          jj_world_step(world, _dt, 1);
+        }
+        jj_vehicle_state(vehicle, nullptr, wheels, 4);
+        expect(wheels[0].steerAngle, isNot(0));
+        expect(wheels[2].steerAngle, 0, reason: 'rear wheels do not steer');
+        final now = _place(arena, world, body);
+        expect(now[0], lessThan(start[0] - 1), reason: 'its right is -X');
+      });
+    });
+
+    test('wheel transforms sit at the wheels, under the body', () {
+      using((arena) {
+        final world = _world(arena);
+        _ground(arena, world);
+        final body = _carBody(arena, world);
+        final vehicle = _vehicle(arena, body);
+        for (var i = 0; i < 90; i++) {
+          jj_world_step(world, _dt, 1);
+        }
+        final out = arena<Float>(4 * JJ_WHEEL_TRANSFORM_FLOATS);
+        expect(jj_vehicle_wheel_transforms(vehicle, out, 4), 4);
+        final car = _place(arena, world, body);
+        for (var i = 0; i < 4; i++) {
+          final o = i * JJ_WHEEL_TRANSFORM_FLOATS;
+          expect((out[o] - car[0]).abs(), closeTo(0.9, 0.05));
+          // Resting on the ground: its centre a radius above it.
+          expect(out[o + 1], closeTo(-0.35, 0.08));
+          final q = [out[o + 3], out[o + 4], out[o + 5], out[o + 6]];
+          final length = math.sqrt(q.fold(0.0, (a, b) => a + b * b));
+          expect(length, closeTo(1, 1e-3));
+        }
+      });
+    });
+
+    test('a moved centre of mass goes back when the vehicle goes', () {
+      using((arena) {
+        final world = _world(arena);
+        final body = _carBody(arena, world);
+        final bodies = JPH_PhysicsSystem_GetBodyInterface(jj_world_joltc(world));
+        final id = body & 0xFFFFFFFF;
+        final com = arena<JPH_RVec3>();
+        final position = arena<JPH_RVec3>();
+        double drop() {
+          JPH_BodyInterface_GetCenterOfMassPosition(bodies, id, com);
+          JPH_BodyInterface_GetPosition(bodies, id, position);
+          return com.ref.y - position.ref.y;
+        }
+
+        expect(drop(), closeTo(0, 1e-4));
+        final vehicle = _vehicle(arena, body, comY: 0.3);
+        expect(drop(), closeTo(0.3, 1e-4), reason: 'lower: +Y is down');
+        jj_vehicle_destroy(vehicle);
+        expect(jj_vehicle_valid(vehicle), isFalse);
+        expect(jj_body_valid(body), isTrue);
+        expect(drop(), closeTo(0, 1e-4));
+        expect(jj_world_vehicle_count(world), 0);
+      });
+    });
+
+    test('it goes with its body and its world; one per dynamic body', () {
+      using((arena) {
+        final world = _world(arena);
+        final body = _carBody(arena, world);
+        final vehicle = _vehicle(arena, body);
+        expect(_vehicle(arena, body), 0, reason: 'a vehicle already');
+        expect(jj_body_valid(vehicle), isFalse);
+        expect(jj_joint_valid(vehicle), isFalse);
+        expect(jj_ragdoll_valid(vehicle), isFalse);
+        expect(jj_vehicle_valid(body), isFalse);
+        jj_body_destroy(body);
+        expect(jj_vehicle_valid(vehicle), isFalse);
+        expect(jj_world_vehicle_count(world), 0);
+        jj_vehicle_set_input(vehicle, 1, 0, 0, 0);
+        jj_vehicle_destroy(vehicle);
+        jj_world_step(world, _dt, 1);
+
+        final still = _carBody(arena, world, motion: JJ_MOTION_KINEMATIC);
+        expect(_vehicle(arena, still), 0, reason: 'not dynamic');
+
+        final again = _vehicle(arena, _carBody(arena, world));
+        jj_world_step(world, _dt, 1);
+        jj_world_destroy(world);
+        expect(jj_vehicle_valid(again), isFalse);
+        expect(jj_vehicle_wheel_count(again), 0);
+        jj_vehicle_destroy(again);
+        expect(jj_live_worlds(), 0);
+      });
+    });
+
+    test('a wheel brushing a wall does not climb it', () {
+      using((arena) {
+        final world = _world(arena);
+        _ground(arena, world);
+        // A wall 1.6 m high across the way, 25 m ahead (-Z).
+        final half = arena<JPH_Vec3>();
+        half.ref
+          ..x = 10
+          ..y = 0.8
+          ..z = 0.4;
+        final settings = JPH_BoxShapeSettings_Create(half, 0.05);
+        final shape = JPH_BoxShapeSettings_CreateShape(settings).cast<JPH_Shape>();
+        JPH_ShapeSettings_Destroy(settings.cast());
+        final s = arena<JJ_BodySettings>();
+        s.ref
+          ..position[1] = -0.8
+          ..position[2] = -25
+          ..rotation[3] = 1
+          ..motionType = JJ_MOTION_STATIC
+          ..friction = 0.3;
+        jj_body_create(world, shape, s);
+        jj_shape_release(shape.cast());
+        final body = _carBody(arena, world);
+        final vehicle = _vehicle(arena, body, comY: 0.2);
+        var highest = 0.0;
+        for (var i = 0; i < 300; i++) {
+          jj_vehicle_set_input(vehicle, 1, 0, 0, 0);
+          jj_world_step(world, _dt, 1);
+          highest = math.min(highest, _place(arena, world, body)[1]);
+        }
+        final now = _place(arena, world, body);
+        expect(now[2], greaterThan(-25), reason: 'stopped by the wall');
+        expect(highest, greaterThan(-1.6), reason: 'never lifted onto it');
+      });
+    });
+
+    test('a reset stops the engine and the wheels', () {
+      using((arena) {
+        final world = _world(arena);
+        _ground(arena, world);
+        final body = _carBody(arena, world);
+        final vehicle = _vehicle(arena, body);
+        for (var i = 0; i < 120; i++) {
+          jj_vehicle_set_input(vehicle, 1, 0, 0, 0);
+          jj_world_step(world, _dt, 1);
+        }
+        jj_vehicle_reset(vehicle);
+        final state = arena<JJ_VehicleState>();
+        final wheels = arena<JJ_WheelState>(4);
+        jj_vehicle_state(vehicle, state, wheels, 4);
+        expect(state.ref.rpm, closeTo(1000, 1));
+        for (var i = 0; i < 4; i++) {
+          expect(wheels[i].angularVelocity, 0);
+        }
       });
     });
   });

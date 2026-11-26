@@ -7,6 +7,8 @@
 
 #include "jj.h"
 
+#include <memory>
+
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyActivationListener.h>
@@ -22,6 +24,7 @@
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Constraints/DistanceConstraint.h>
 #include <Jolt/Physics/Constraints/FixedConstraint.h>
@@ -30,6 +33,9 @@
 #include <Jolt/Physics/Constraints/SixDOFConstraint.h>
 #include <Jolt/Physics/Constraints/SliderConstraint.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
+#include <Jolt/Physics/Vehicle/VehicleConstraint.h>
+#include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
 #ifdef JPH_DEBUG_RENDERER
 #include <Jolt/Renderer/DebugRendererSimple.h>
 #endif
@@ -152,9 +158,10 @@ class JjIgnoreBody final : public BodyFilter {
 // ---- Handles -------------------------------------------------------------
 //
 // world:   generation(32) << 32 | (slot + 1)
-// object:  generation(14) << 50 | type(2) << 48 | (slot + 1)(16) << 32 | low
-// For a body, low is its BodyID (index and sequence); for a joint or a
-// character, sequence(12) << 20 | index(20) into the world's list. A world's
+// object:  generation(13) << 51 | type(3) << 48 | (slot + 1)(16) << 32 | low
+// For a body, low is its BodyID (index and sequence); for a joint, ragdoll,
+// vehicle or character, sequence(12) << 20 | index(20) into the world's
+// list. A world's
 // generation is bumped each time its slot is reused, and an entry's sequence
 // each time its index is.
 
@@ -163,8 +170,9 @@ enum HandleType : uint32 {
   kBodyHandle = 1,
   kJointHandle = 2,
   kCharacterHandle = 3,
+  kVehicleHandle = 4,
 };
-constexpr uint32 kGenMask = 0x3FFF;
+constexpr uint32 kGenMask = 0x1FFF;
 constexpr uint32 kIndexBits = 20;
 constexpr uint32 kIndexMask = (1u << kIndexBits) - 1;
 constexpr uint32 kSeqMask = 0xFFF;
@@ -173,7 +181,7 @@ inline int64_t worldHandle(uint32 slot, uint32 gen) {
   return int64_t((uint64(gen) << 32) | uint64(slot + 1));
 }
 inline uint32 objectTag(uint32 slot, uint32 gen, HandleType type) {
-  return ((gen & kGenMask) << 18) | (uint32(type) << 16) | ((slot + 1) & 0xFFFF);
+  return ((gen & kGenMask) << 19) | (uint32(type) << 16) | ((slot + 1) & 0xFFFF);
 }
 inline int64_t objectHandle(uint32 tag, uint32 low) {
   return int64_t((uint64(tag) << 32) | uint64(low));
@@ -214,6 +222,22 @@ struct JjJoint {
 struct JjRagdoll {
   Ref<RagdollSettings> settings;
   Ref<Ragdoll> ragdoll;
+  uint32 seq = 0;
+};
+
+struct JjVehicle {
+  Ref<VehicleConstraint> constraint;
+  Ref<VehicleCollisionTester> tester;
+  // What its wheels may stand on (see JjWheelGround).
+  std::unique_ptr<BodyFilter> ground;
+  BodyID body;
+  // The body's own shape while a moved centre of mass stands in for it;
+  // null when it was not moved.
+  RefConst<Shape> ownShape;
+  float mass = 0;  // the body's mass, kept through a moved centre of mass
+  Vec3 forward = Vec3::sAxisZ();
+  Vec3 up = Vec3::sAxisY();
+  Vec3 right = -Vec3::sAxisX();  // forward x up
   uint32 seq = 0;
 };
 
@@ -275,6 +299,8 @@ struct JjWorld {
   std::vector<uint32> jointSeq;
   std::vector<JjRagdoll*> ragdolls;  // index; null when free
   std::vector<uint32> ragdollSeq;
+  std::vector<JjVehicle*> vehicles;  // index; null when free
+  std::vector<uint32> vehicleSeq;
   CollisionGroup::GroupID nextGroup = 1;  // each ragdoll's own
   BodyIDVector scratchIds;
 
@@ -282,6 +308,26 @@ struct JjWorld {
   int64_t bodyHandle(BodyID id) const {
     return objectHandle(tag(kBodyHandle), id.GetIndexAndSequenceNumber());
   }
+};
+
+// What a vehicle's wheels may stand on: anything but a vehicle, its own
+// body or another's. A wheel's sphere that met another car took its side or
+// roof for road and climbed onto it, lifting its own car onto two wheels.
+class JjWheelGround final : public BodyFilter {
+ public:
+  explicit JjWheelGround(const JjWorld* world) : world_(world) {}
+  bool ShouldCollide(const BodyID& id) const override {
+    for (const JjVehicle* v : world_->vehicles) {
+      if (v != nullptr && v->body == id) return false;
+    }
+    return true;
+  }
+  bool ShouldCollideLocked(const Body& body) const override {
+    return ShouldCollide(body.GetID());
+  }
+
+ private:
+  const JjWorld* world_;
 };
 
 static uint64 pairKey(BodyID a, BodyID b) {
@@ -478,7 +524,7 @@ static JjWorld* findOwner(int64_t handle, HandleType type, uint32* low) {
   uint64 h = uint64(handle);
   uint32 tag = uint32(h >> 32);
   uint32 slot = (tag & 0xFFFF) - 1;
-  if (((tag >> 16) & 3) != uint32(type) || slot >= gWorlds.size()) return nullptr;
+  if (((tag >> 16) & 7) != uint32(type) || slot >= gWorlds.size()) return nullptr;
   JjWorld* w = gWorlds[slot];
   if (w == nullptr || w->tag(type) != tag) return nullptr;
   *low = uint32(h & 0xFFFFFFFF);
@@ -567,6 +613,47 @@ static void removeRagdoll(JjWorld* w, uint32 index) {
   delete r;  // the Ragdoll destroys its bodies; its constraints go with it
 }
 
+static JjVehicle* findVehicle(int64_t handle, JjWorld** world, uint32* index) {
+  uint32 low = 0;
+  JjWorld* w = findOwner(handle, kVehicleHandle, &low);
+  if (w == nullptr) return nullptr;
+  uint32 i = low & kIndexMask;
+  if (i >= w->vehicles.size()) return nullptr;
+  JjVehicle* v = w->vehicles[i];
+  if (v == nullptr || v->seq != (low >> kIndexBits)) return nullptr;
+  *world = w;
+  if (index != nullptr) *index = i;
+  return v;
+}
+
+/// Sets a dynamic body's mass, scaling its inertia with it.
+static void scaleMass(JjWorld* w, BodyID id, float mass) {
+  if (!(mass > 0.0f) || !std::isfinite(mass)) return;
+  BodyLockWrite lock(w->system->GetBodyLockInterface(), id);
+  if (!lock.Succeeded()) return;
+  Body& body = lock.GetBody();
+  if (body.IsDynamic()) body.GetMotionProperties()->ScaleToMass(mass);
+}
+
+/// Takes a vehicle out of its world. With [restore] its body (still alive)
+/// gets its own shape back, and with it its own centre of mass.
+static void removeVehicle(JjWorld* w, uint32 index, bool restore) {
+  JjVehicle* v = w->vehicles[index];
+  if (v == nullptr) return;
+  w->system->RemoveStepListener(v->constraint);
+  w->system->RemoveConstraint(v->constraint);
+  if (restore && v->ownShape != nullptr) {
+    BodyInterface& bodies = w->system->GetBodyInterface();
+    if (bodies.IsAdded(v->body)) {
+      bodies.SetShape(v->body, v->ownShape, true, EActivation::DontActivate);
+      scaleMass(w, v->body, v->mass);
+    }
+  }
+  w->vehicles[index] = nullptr;
+  w->vehicleSeq[index] = (w->vehicleSeq[index] + 1) & kSeqMask;
+  delete v;
+}
+
 static void removeJoint(JjWorld* w, uint32 index) {
   JjJoint* j = w->joints[index];
   if (j == nullptr) return;
@@ -586,12 +673,14 @@ static void removeCharacter(JjWorld* w, uint32 index) {
 }
 
 /// Tears a world down in an order that is safe whatever state it is in:
-/// listeners off, characters (their inner bodies need the system), joints
-/// (they point at bodies), bodies, then the system and what it uses.
+/// listeners off, characters (their inner bodies need the system), vehicles
+/// and joints (they point at bodies), bodies, then the system and what it
+/// uses.
 static void destroyWorld(JjWorld* w) {
   w->system->SetContactListener(nullptr);
   w->system->SetBodyActivationListener(nullptr);
   for (uint32 i = 0; i < w->characters.size(); i++) removeCharacter(w, i);
+  for (uint32 i = 0; i < w->vehicles.size(); i++) removeVehicle(w, i, false);
   for (uint32 i = 0; i < w->joints.size(); i++) removeJoint(w, i);
   for (uint32 i = 0; i < w->ragdolls.size(); i++) removeRagdoll(w, i);
 
@@ -1141,7 +1230,11 @@ void jj_body_destroy(int64_t body) {
   if (!findBody(body, &w, &id)) return;
   // A ragdoll's part goes with its ragdoll, never alone.
   if (isRagdollPart(w, id)) return;
-  // Its joints first: a joint must never outlive a body it holds.
+  // Its vehicle and joints first: neither may outlive a body it holds.
+  for (uint32 i = 0; i < w->vehicles.size(); i++) {
+    JjVehicle* v = w->vehicles[i];
+    if (v != nullptr && v->body == id) removeVehicle(w, i, false);
+  }
   for (uint32 i = 0; i < w->joints.size(); i++) {
     JjJoint* j = w->joints[i];
     if (j != nullptr && (j->a == id || j->b == id)) removeJoint(w, i);
@@ -1794,6 +1887,340 @@ int32_t jj_world_ragdoll_count(int64_t world) {
   if (w == nullptr) return 0;
   int32_t n = 0;
   for (JjRagdoll* r : w->ragdolls) n += r != nullptr ? 1 : 0;
+  return n;
+}
+
+/* ---- Vehicles ----------------------------------------------------------- */
+
+/// Jolt's tyre curve scaled up or down: the slip it peaks at stays, the
+/// grip changes.
+static void scaleCurve(LinearCurve& curve, float by) {
+  if (!(by > 0.0f) || !std::isfinite(by)) return;
+  for (LinearCurve::Point& p : curve.mPoints) p.mY *= by;
+}
+
+static bool finite3(const float* v) {
+  return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+int64_t jj_vehicle_create(int64_t body, const JJ_VehicleSettings* s) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  commitStack();
+  JjWorld* w = nullptr;
+  BodyID id;
+  if (s == nullptr || !findBody(body, &w, &id)) return 0;
+  if (s->wheelCount < 1 || s->wheelCount > JJ_VEHICLE_MAX_WHEELS) return 0;
+  if (s->gearCount < 1 || s->gearCount > JJ_VEHICLE_MAX_GEARS) return 0;
+  if (!finite3(s->up) || !finite3(s->forward) || !finite3(s->centerOfMassOffset)) return 0;
+  for (JjVehicle* v : w->vehicles) {
+    if (v != nullptr && v->body == id) return 0;  // one vehicle per body
+  }
+  BodyInterface& bodies = w->system->GetBodyInterface();
+  if (bodies.GetMotionType(id) != EMotionType::Dynamic) return 0;
+
+  // Its axes: up as given, forward square to it, right = forward x up.
+  Vec3 up = vec3(s->up);
+  up = up.LengthSq() > 1.0e-12f ? up.Normalized() : Vec3::sAxisY();
+  Vec3 forward = vec3(s->forward);
+  forward = forward - up * forward.Dot(up);
+  forward = forward.LengthSq() > 1.0e-12f ? forward.Normalized()
+                                          : up.GetNormalizedPerpendicular();
+  Vec3 right = forward.Cross(up).Normalized();
+
+  Ref<VehicleConstraintSettings> settings = new VehicleConstraintSettings;
+  settings->mUp = up;
+  settings->mForward = forward;
+  settings->mMaxPitchRollAngle =
+      s->maxPitchRollAngle > 0.0f && s->maxPitchRollAngle < JPH_PI ? s->maxPitchRollAngle
+                                                                    : JPH_PI;
+  settings->mWheels.resize(size_t(s->wheelCount));
+  for (int32_t i = 0; i < s->wheelCount; i++) {
+    const JJ_VehicleWheel& in = s->wheels[i];
+    Ref<WheelSettingsWV> wheel = new WheelSettingsWV;
+    wheel->mPosition = vec3(in.position);
+    wheel->mSuspensionDirection = -up;
+    wheel->mSteeringAxis = up;
+    wheel->mWheelUp = up;
+    wheel->mWheelForward = forward;
+    float minLength = std::max(0.0f, in.suspensionMinLength);
+    wheel->mSuspensionMinLength = minLength;
+    wheel->mSuspensionMaxLength = std::max(minLength, in.suspensionMaxLength);
+    wheel->mSuspensionPreloadLength = std::max(0.0f, in.suspensionPreload);
+    if (in.suspensionFrequency > 0.0f) {
+      wheel->mSuspensionSpring.mFrequency = in.suspensionFrequency;
+    }
+    wheel->mSuspensionSpring.mDamping = std::max(0.0f, in.suspensionDamping);
+    wheel->mRadius = in.radius > 0.0f ? in.radius : 0.3f;
+    wheel->mWidth = in.width > 0.0f ? in.width : 0.1f;
+    wheel->mMaxSteerAngle = std::max(0.0f, in.maxSteerAngle);
+    wheel->mMaxBrakeTorque = std::max(0.0f, in.maxBrakeTorque);
+    wheel->mMaxHandBrakeTorque = std::max(0.0f, in.maxHandBrakeTorque);
+    if (in.inertia > 0.0f) wheel->mInertia = in.inertia;
+    wheel->mAngularDamping = std::max(0.0f, in.angularDamping);
+    scaleCurve(wheel->mLongitudinalFriction, in.longitudinalGrip);
+    scaleCurve(wheel->mLateralFriction, in.lateralGrip);
+    settings->mWheels[size_t(i)] = wheel;
+  }
+
+  WheeledVehicleControllerSettings* controller = new WheeledVehicleControllerSettings;
+  settings->mController = controller;
+  VehicleEngineSettings& engine = controller->mEngine;
+  if (s->engineMaxTorque > 0.0f) engine.mMaxTorque = s->engineMaxTorque;
+  if (s->engineMinRpm > 0.0f) engine.mMinRPM = s->engineMinRpm;
+  if (s->engineMaxRpm > engine.mMinRPM) engine.mMaxRPM = s->engineMaxRpm;
+  if (s->engineInertia > 0.0f) engine.mInertia = s->engineInertia;
+  engine.mAngularDamping = std::max(0.0f, s->engineAngularDamping);
+  VehicleTransmissionSettings& gearbox = controller->mTransmission;
+  gearbox.mMode = ETransmissionMode::Auto;
+  gearbox.mGearRatios.clear();
+  for (int32_t g = 0; g < s->gearCount; g++) {
+    gearbox.mGearRatios.push_back(s->gearRatios[g] > 0.0f ? s->gearRatios[g] : 1.0f);
+  }
+  gearbox.mReverseGearRatios.clear();
+  gearbox.mReverseGearRatios.push_back(s->reverseGearRatio < 0.0f ? s->reverseGearRatio
+                                                                  : -2.9f);
+  if (s->shiftUpRpm > 0.0f) gearbox.mShiftUpRPM = s->shiftUpRpm;
+  if (s->shiftDownRpm > 0.0f) gearbox.mShiftDownRPM = s->shiftDownRpm;
+  if (s->switchTime >= 0.0f) gearbox.mSwitchTime = s->switchTime;
+  if (s->clutchStrength > 0.0f) gearbox.mClutchStrength = s->clutchStrength;
+
+  // A differential for each pair with a driven wheel; the engine's torque
+  // is shared out evenly between them.
+  float ratio = s->differentialRatio > 0.0f ? s->differentialRatio : 3.42f;
+  float slip = s->limitedSlipRatio > 1.0f ? s->limitedSlipRatio : 1.4f;
+  for (int32_t left = 0; left < s->wheelCount; left += 2) {
+    int32_t rightWheel = left + 1 < s->wheelCount ? left + 1 : -1;
+    bool leftDriven = s->wheels[left].driven;
+    bool rightDriven = rightWheel >= 0 && s->wheels[rightWheel].driven;
+    if (!leftDriven && !rightDriven) continue;
+    VehicleDifferentialSettings d;
+    d.mLeftWheel = leftDriven ? left : -1;
+    d.mRightWheel = rightDriven ? rightWheel : -1;
+    d.mDifferentialRatio = ratio;
+    d.mLimitedSlipRatio = slip;
+    controller->mDifferentials.push_back(d);
+  }
+  for (VehicleDifferentialSettings& d : controller->mDifferentials) {
+    d.mEngineTorqueRatio = 1.0f / float(controller->mDifferentials.size());
+  }
+  controller->mDifferentialLimitedSlipRatio = slip;
+  if (s->antiRollStiffness > 0.0f) {
+    for (int32_t left = 0; left + 1 < s->wheelCount; left += 2) {
+      VehicleAntiRollBar bar;
+      bar.mLeftWheel = left;
+      bar.mRightWheel = left + 1;
+      bar.mStiffness = s->antiRollStiffness;
+      settings->mAntiRollBars.push_back(bar);
+    }
+  }
+
+  JjVehicle* v = new JjVehicle();
+  v->body = id;
+  v->forward = forward;
+  v->up = up;
+  v->right = right;
+
+  // A moved centre of mass: the body's shape wrapped, its mass kept.
+  Vec3 offset = vec3(s->centerOfMassOffset);
+  if (offset.LengthSq() > 1.0e-12f) {
+    RefConst<Shape> own = bodies.GetShape(id);
+    float mass = 0.0f;
+    {
+      BodyLockRead lock(w->system->GetBodyLockInterface(), id);
+      if (lock.Succeeded()) {
+        float inverse = lock.GetBody().GetMotionProperties()->GetInverseMass();
+        mass = inverse > 0.0f ? 1.0f / inverse : 0.0f;
+      }
+    }
+    OffsetCenterOfMassShapeSettings moved(offset, own);
+    ShapeSettings::ShapeResult made = moved.Create();
+    if (made.IsValid()) {
+      v->ownShape = own;
+      v->mass = mass;
+      bodies.SetShape(id, made.Get(), true, EActivation::DontActivate);
+      scaleMass(w, id, mass);
+    }
+  }
+
+  {
+    BodyLockWrite lock(w->system->GetBodyLockInterface(), id);
+    if (!lock.Succeeded()) {
+      delete v;
+      return 0;
+    }
+    v->constraint = new VehicleConstraint(lock.GetBody(), *settings);
+  }
+  // The wheels are spheres cast down the suspension, and only ground they
+  // could stand on counts: a wheel brushing a wall must not take the wall's
+  // face for ground and climb it. Ground is up to the slope limit from the
+  // world's up (against its gravity); a world with none takes the
+  // vehicle's own up, as it is turned now.
+  float sphere = 1.0e9f;
+  for (int32_t i = 0; i < s->wheelCount; i++) {
+    const JJ_VehicleWheel& in = s->wheels[i];
+    float radius = in.radius > 0.0f ? in.radius : 0.3f;
+    float width = in.width > 0.0f ? in.width : 0.1f;
+    sphere = std::min(sphere, std::min(radius, 0.5f * width));
+  }
+  Vec3 gravity = w->system->GetGravity();
+  Vec3 worldUp = gravity.LengthSq() > 1.0e-12f ? -gravity.Normalized()
+                                               : bodies.GetRotation(id) * up;
+  float slope = s->maxSlopeAngle > 0.0f && s->maxSlopeAngle < 0.5f * JPH_PI
+                    ? s->maxSlopeAngle
+                    : DegreesToRadians(55.0f);
+  v->tester = new VehicleCollisionTesterCastSphere(bodies.GetObjectLayer(id), sphere,
+                                                   worldUp, slope);
+  v->ground = std::make_unique<JjWheelGround>(w);
+  v->tester->SetBodyFilter(v->ground.get());
+  v->constraint->SetVehicleCollisionTester(v->tester);
+  w->system->AddConstraint(v->constraint);
+  w->system->AddStepListener(v->constraint);
+  bodies.ActivateBody(id);
+
+  uint32 i = freeIndex(w->vehicles, w->vehicleSeq);
+  v->seq = w->vehicleSeq[i];
+  w->vehicles[i] = v;
+  return objectHandle(w->tag(kVehicleHandle), entryLow(i, v->seq));
+}
+
+void jj_vehicle_destroy(int64_t vehicle) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  uint32 i = 0;
+  if (findVehicle(vehicle, &w, &i) != nullptr) removeVehicle(w, i, true);
+}
+
+bool jj_vehicle_valid(int64_t vehicle) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  return findVehicle(vehicle, &w, nullptr) != nullptr;
+}
+
+int64_t jj_vehicle_body(int64_t vehicle) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjVehicle* v = findVehicle(vehicle, &w, nullptr);
+  return v == nullptr ? 0 : w->bodyHandle(v->body);
+}
+
+int32_t jj_vehicle_wheel_count(int64_t vehicle) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjVehicle* v = findVehicle(vehicle, &w, nullptr);
+  return v == nullptr ? 0 : int32_t(v->constraint->GetWheels().size());
+}
+
+void jj_vehicle_set_input(int64_t vehicle, float forward, float right, float brake,
+                          float handBrake) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjVehicle* v = findVehicle(vehicle, &w, nullptr);
+  if (v == nullptr) return;
+  auto clamp = [](float x, float lo, float hi) {
+    return std::isfinite(x) ? std::min(hi, std::max(lo, x)) : 0.0f;
+  };
+  forward = clamp(forward, -1.0f, 1.0f);
+  right = clamp(right, -1.0f, 1.0f);
+  brake = clamp(brake, 0.0f, 1.0f);
+  handBrake = clamp(handBrake, 0.0f, 1.0f);
+  auto* controller = static_cast<WheeledVehicleController*>(v->constraint->GetController());
+  controller->SetDriverInput(forward, right, brake, handBrake);
+  if (forward != 0.0f || right != 0.0f || brake != 0.0f || handBrake != 0.0f) {
+    w->system->GetBodyInterface().ActivateBody(v->body);
+  }
+}
+
+int32_t jj_vehicle_state(int64_t vehicle, JJ_VehicleState* out, JJ_WheelState* wheels,
+                         int32_t capacity) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjVehicle* v = findVehicle(vehicle, &w, nullptr);
+  if (v == nullptr) {
+    if (out != nullptr) std::memset(out, 0, sizeof(JJ_VehicleState));
+    return 0;
+  }
+  const auto* controller =
+      static_cast<const WheeledVehicleController*>(v->constraint->GetController());
+  const Wheels& all = v->constraint->GetWheels();
+  if (out != nullptr) {
+    std::memset(out, 0, sizeof(JJ_VehicleState));
+    BodyLockRead lock(w->system->GetBodyLockInterfaceNoLock(), v->body);
+    if (lock.Succeeded()) {
+      const Body& b = lock.GetBody();
+      out->forwardSpeed = (b.GetRotation() * v->forward).Dot(b.GetLinearVelocity());
+      out->awake = b.IsActive();
+    }
+    out->rpm = controller->GetEngine().GetCurrentRPM();
+    out->gear = controller->GetTransmission().GetCurrentGear();
+    out->clutch = controller->GetTransmission().GetClutchFriction();
+    for (const Wheel* wheel : all) out->wheelsOnGround += wheel->HasContact() ? 1 : 0;
+  }
+  int32_t n = 0;
+  if (wheels != nullptr) {
+    for (; n < capacity && n < int32_t(all.size()); n++) {
+      const auto* wheel = static_cast<const WheelWV*>(all[size_t(n)]);
+      JJ_WheelState& o = wheels[n];
+      std::memset(&o, 0, sizeof(JJ_WheelState));
+      o.hasContact = wheel->HasContact();
+      if (o.hasContact) {
+        BodyID ground = wheel->GetContactBodyID();
+        o.contactBody = ground.IsInvalid() ? 0 : w->bodyHandle(ground);
+        putR3(o.contactPoint, wheel->GetContactPosition());
+        put3(o.contactNormal, wheel->GetContactNormal());
+      }
+      o.suspensionLength = wheel->GetSuspensionLength();
+      o.angularVelocity = wheel->GetAngularVelocity();
+      o.rotationAngle = wheel->GetRotationAngle();
+      o.steerAngle = wheel->GetSteerAngle();
+      o.longitudinalSlip = wheel->mLongitudinalSlip;
+      o.lateralSlip = wheel->mLateralSlip;
+    }
+  }
+  return n;
+}
+
+int32_t jj_vehicle_wheel_transforms(int64_t vehicle, float* out, int32_t capacity) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjVehicle* v = findVehicle(vehicle, &w, nullptr);
+  if (v == nullptr || out == nullptr) return 0;
+  int32_t count = int32_t(v->constraint->GetWheels().size());
+  int32_t n = 0;
+  for (; n < capacity && n < count; n++) {
+    RMat44 m = v->constraint->GetWheelWorldTransform(uint(n), v->right, v->up);
+    float* o = out + n * JJ_WHEEL_TRANSFORM_FLOATS;
+    putR3(o, m.GetTranslation());
+    Quat q = m.GetQuaternion().Normalized();
+    o[3] = q.GetX();
+    o[4] = q.GetY();
+    o[5] = q.GetZ();
+    o[6] = q.GetW();
+  }
+  return n;
+}
+
+void jj_vehicle_reset(int64_t vehicle) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = nullptr;
+  JjVehicle* v = findVehicle(vehicle, &w, nullptr);
+  if (v == nullptr) return;
+  auto* controller = static_cast<WheeledVehicleController*>(v->constraint->GetController());
+  controller->SetDriverInput(0.0f, 0.0f, 0.0f, 0.0f);
+  VehicleEngine& engine = controller->GetEngine();
+  engine.SetCurrentRPM(0.0f);  // clamped up to idle
+  controller->GetTransmission().Set(0, 0.0f);
+  for (Wheel* wheel : v->constraint->GetWheels()) {
+    wheel->SetAngularVelocity(0.0f);
+    wheel->SetSteerAngle(0.0f);
+  }
+}
+
+int32_t jj_world_vehicle_count(int64_t world) {
+  std::lock_guard<std::recursive_mutex> guard(gLock);
+  JjWorld* w = findWorld(world);
+  if (w == nullptr) return 0;
+  int32_t n = 0;
+  for (JjVehicle* v : w->vehicles) n += v != nullptr ? 1 : 0;
   return n;
 }
 

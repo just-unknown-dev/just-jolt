@@ -1,3 +1,15 @@
+## 0.4.0
+
+### Added
+
+* Wheeled vehicles, Jolt's own (`VehicleConstraint` with a `WheeledVehicleController`): `jj_vehicle_create(body, settings)` makes a dynamic body a vehicle from a `JJ_VehicleSettings` — its up and forward, up to 8 wheels in left-right pairs (`JJ_VehicleWheel`: attachment point, suspension lengths, preload, spring frequency and damping, radius, width, steering, driven or not, brake and hand-brake torque, longitudinal and lateral grip scaling Jolt's tyre curves, inertia, damping), an engine (torque, idle and redline, inertia), a gearbox that shifts by itself (up to 8 forward ratios, reverse, shift points, switch time, clutch), differentials (one for each pair with a driven wheel; ratio, limited slip), anti-roll bars, a pitch/roll limit, and a centre-of-mass offset that lowers the body's centre of mass while it is a vehicle, its mass kept. The wheels are spheres cast on the body's own layer; sensors are passed over, and only ground within `maxSlopeAngle` (55° by default) of the world's up counts, so a wheel brushing a wall never climbs it. A vehicle's body is never ground, its own or another's: a wheel that met another car took its side or roof for road, climbed it, and lifted its own car onto two wheels.
+* `jj_vehicle_set_input` (forward, steering, brake, hand brake; wakes the body), `jj_vehicle_state` (`JJ_VehicleState`: forward speed, rpm, gear, clutch, wheels on the ground, awake; `JJ_WheelState` per wheel: contact, ground body, point and normal, suspension length, spin, roll angle, steering, longitudinal and lateral slip), `jj_vehicle_wheel_transforms` (where to draw each wheel), `jj_vehicle_reset`, `jj_vehicle_destroy` (the body's own centre of mass back), `jj_vehicle_valid`, `jj_vehicle_body`, `jj_vehicle_wheel_count` and `jj_world_vehicle_count`.
+* A vehicle goes with its body (`jj_body_destroy`) and its world, in any order; a body is a vehicle once.
+
+### Changed
+
+* Object handles carry a 3-bit kind (vehicles are the fifth) and a 13-bit world generation, down from 14. Handles stay opaque: compare a body's upper 32 bits with `jj_world_handle_tag`, as before.
+
 ## 0.3.0
 
 ### Added
