@@ -1,5 +1,5 @@
 name: just_jolt
-description: "Jolt Physics v5.6.0 for Dart: joltc's C API and a C layer for batched reads, events, queries, characters and joints, compiled from source by a native build hook."
+description: "Jolt Physics v5.6.0 for Dart: joltc's C API and a C layer for batched reads, events, queries, characters and joints, compiled from source by a build hook, and WebAssembly for the web."
 version: 0.4.0
 homepage: https://github.com/just-unknown-dev/just-jolt
 repository: https://github.com/just-unknown-dev/just-jolt
@@ -27,6 +27,14 @@ dev_dependencies:
   ffigen: ^12.0.0
   lints: ^6.0.0
   test: ^1.26.0
+
+# The web's library, built by tool/build_web.dart and shipped in lib/assets.
+# Named here so a Flutter web app that uses this package has it in its assets
+# (pub ignores this section, and other platforms leave the file out).
+flutter:
+  assets:
+    - path: packages/just_jolt/assets/just_jolt.wasm
+      platforms: [web]
 
 # This package's own tests need the library. An app that uses Jolt says the
 # same in its pubspec; without it nothing is compiled (see hook/build.dart).

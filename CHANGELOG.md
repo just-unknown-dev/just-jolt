@@ -1,3 +1,19 @@
+## Unreleased
+
+Jolt in the browser.
+
+### Added
+
+* The web runs Jolt, in JavaScript and WebAssembly builds: the package carries it as a WebAssembly file (`lib/assets/just_jolt.wasm`, 1.5 MB, 406 KB gzipped), with every function the native library has but three (`JPH_Shape_CastRay2`, `JPH_Shape_CollidePoint2`, `JPH_Shape_Draw`). One thread, and WebAssembly SIMD, which every current browser has. Until now `Jolt.start` said there that Jolt cannot run. Verified in Chrome on Windows.
+* `Jolt.load({read, workerThreads})`: loads the library where it has to be loaded, which is the web, then starts it. On native platforms it is `Jolt.start`. A Flutter web app has the file among its assets.
+* `package:just_jolt/memory.dart`: `dart:ffi`'s and `package:ffi`'s pointers, structs, `calloc` and arenas on native platforms, and classes of the same names on the web, so one source uses the bindings everywhere. Also `handleTag`, `handleId`, `newHandles` and `firstHandles`, which know how many bits a handle has, and `FloatBuffer` and `HandleBuffer` for batched reads.
+* `tool/generate_web.dart` and `tool/build_web.dart` write the web's bindings and build its library, with Emscripten, for those who change the C layer. Apps need neither.
+
+### Changed
+
+* `package:just_jolt/ffi.dart` compiles for the web.
+* On the web `Jolt.start` answers that Jolt is not loaded until `Jolt.load` has finished.
+
 ## 0.4.0
 
 ### Added

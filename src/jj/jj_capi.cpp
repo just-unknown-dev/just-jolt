@@ -164,6 +164,10 @@ class JjIgnoreBody final : public BodyFilter {
 // list. A world's
 // generation is bumped each time its slot is reused, and an entry's sequence
 // each time its index is.
+//
+// On the web a handle is a JavaScript number, exact up to 53 bits, so its
+// upper part has 21 bits instead of 32: a world's generation(21), or an
+// object's generation(10) | type(3) | (slot + 1)(8).
 
 enum HandleType : uint32 {
   kRagdollHandle = 0,
@@ -172,7 +176,16 @@ enum HandleType : uint32 {
   kCharacterHandle = 3,
   kVehicleHandle = 4,
 };
+#ifdef __EMSCRIPTEN__
+constexpr uint32 kSlotBits = 8;
+constexpr uint32 kGenMask = 0x3FF;
+constexpr uint32 kWorldGenMask = 0x1FFFFF;
+#else
+constexpr uint32 kSlotBits = 16;
 constexpr uint32 kGenMask = 0x1FFF;
+constexpr uint32 kWorldGenMask = 0xFFFFFFFF;
+#endif
+constexpr uint32 kSlotMask = (1u << kSlotBits) - 1;
 constexpr uint32 kIndexBits = 20;
 constexpr uint32 kIndexMask = (1u << kIndexBits) - 1;
 constexpr uint32 kSeqMask = 0xFFF;
@@ -181,7 +194,8 @@ inline int64_t worldHandle(uint32 slot, uint32 gen) {
   return int64_t((uint64(gen) << 32) | uint64(slot + 1));
 }
 inline uint32 objectTag(uint32 slot, uint32 gen, HandleType type) {
-  return ((gen & kGenMask) << 19) | (uint32(type) << 16) | ((slot + 1) & 0xFFFF);
+  return ((gen & kGenMask) << (kSlotBits + 3)) | (uint32(type) << kSlotBits) |
+         ((slot + 1) & kSlotMask);
 }
 inline int64_t objectHandle(uint32 tag, uint32 low) {
   return int64_t((uint64(tag) << 32) | uint64(low));
@@ -523,8 +537,8 @@ static JjWorld* findWorld(int64_t handle) {
 static JjWorld* findOwner(int64_t handle, HandleType type, uint32* low) {
   uint64 h = uint64(handle);
   uint32 tag = uint32(h >> 32);
-  uint32 slot = (tag & 0xFFFF) - 1;
-  if (((tag >> 16) & 7) != uint32(type) || slot >= gWorlds.size()) return nullptr;
+  uint32 slot = (tag & kSlotMask) - 1;
+  if (((tag >> kSlotBits) & 7) != uint32(type) || slot >= gWorlds.size()) return nullptr;
   JjWorld* w = gWorlds[slot];
   if (w == nullptr || w->tag(type) != tag) return nullptr;
   *low = uint32(h & 0xFFFFFFFF);
@@ -1015,14 +1029,15 @@ int64_t jj_world_create(const JJ_WorldSettings* s) {
   uint32 slot = 0;
   while (slot < gWorlds.size() && gWorlds[slot] != nullptr) slot++;
   if (slot == gWorlds.size()) {
-    if (slot >= 0xFFFE) return 0;
+    if (slot >= kSlotMask - 1) return 0;
     gWorlds.push_back(nullptr);
     gGenerations.push_back(0);
   }
 
   JjWorld* w = new JjWorld();
   w->slot = slot;
-  w->gen = ++gGenerations[slot];
+  gGenerations[slot] = (gGenerations[slot] + 1) & kWorldGenMask;
+  w->gen = gGenerations[slot];
   w->reportStay = s->reportContactStay;
   w->reportActivation = s->reportActivation;
   for (int i = 0; i < JJ_LAYER_COUNT; i++) w->collides[i] = s->collides[i] & 0xFFFF;

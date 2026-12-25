@@ -1,4 +1,4 @@
-// The native layer on its own: Jolt builds and initialises, and worlds,
+// The C layer on its own, native and in a browser: Jolt initialises, and worlds,
 // bodies, joints, characters, ragdolls and vehicles can be torn down in
 // any order. Ported from
 // just_physics_engine's Box2D teardown cases: a hot restart finalizes
@@ -6,15 +6,11 @@
 // before its own bodies. If one of these regresses the test runner crashes
 // rather than failing.
 
-@TestOn('vm')
-library;
-
-import 'dart:ffi';
 import 'dart:math' as math;
 
-import 'package:ffi/ffi.dart';
 import 'package:test/test.dart';
 import 'package:just_jolt/ffi.dart';
+import 'package:just_jolt/memory.dart';
 
 const _dt = 1 / 60;
 
@@ -148,7 +144,12 @@ int _ground(Arena arena, int world) {
 
 /// A 1200 kg car body, 1.8 x 0.5 x 4 m, its middle [height] m above the
 /// ground.
-int _carBody(Arena arena, int world, {int motion = JJ_MOTION_DYNAMIC, double height = 1}) {
+int _carBody(
+  Arena arena,
+  int world, {
+  int motion = JJ_MOTION_DYNAMIC,
+  double height = 1,
+}) {
   final half = arena<JPH_Vec3>();
   half.ref
     ..x = 0.9
@@ -227,7 +228,7 @@ List<double> _place(Arena arena, int world, int body) {
 }
 
 void main() {
-  setUpAll(() => expect(jj_init(-1), isTrue));
+  setUpAll(() async => expect(await Jolt.load(), isNull));
   tearDown(jj_destroy_all);
 
   test('the library is Jolt 5.6.0 and initialises again safely', () {
@@ -279,7 +280,7 @@ void main() {
       expect(jj_body_valid(character), isFalse);
       expect(jj_world_valid(a), isFalse);
       expect(
-        (a >>> 32),
+        handleTag(a),
         jj_world_handle_tag(world),
         reason: 'body handles carry the tag',
       );
@@ -377,8 +378,8 @@ void main() {
         final live = _body(arena, second, shape);
         jj_shape_release(shape.cast());
         expect(
-          stale & 0xFFFFFFFF,
-          live & 0xFFFFFFFF,
+          handleId(stale),
+          handleId(live),
           reason: 'the same BodyID in each world',
         );
         jj_world_finalize(Pointer.fromAddress(first));
@@ -789,7 +790,9 @@ void main() {
       using((arena) {
         final world = _world(arena);
         final body = _carBody(arena, world);
-        final bodies = JPH_PhysicsSystem_GetBodyInterface(jj_world_joltc(world));
+        final bodies = JPH_PhysicsSystem_GetBodyInterface(
+          jj_world_joltc(world),
+        );
         final id = body & 0xFFFFFFFF;
         final com = arena<JPH_RVec3>();
         final position = arena<JPH_RVec3>();
@@ -851,7 +854,9 @@ void main() {
           ..y = 0.8
           ..z = 0.4;
         final settings = JPH_BoxShapeSettings_Create(half, 0.05);
-        final shape = JPH_BoxShapeSettings_CreateShape(settings).cast<JPH_Shape>();
+        final shape = JPH_BoxShapeSettings_CreateShape(
+          settings,
+        ).cast<JPH_Shape>();
         JPH_ShapeSettings_Destroy(settings.cast());
         final s = arena<JJ_BodySettings>();
         s.ref

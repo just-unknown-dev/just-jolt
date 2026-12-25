@@ -1,12 +1,19 @@
 # just_jolt architecture
 
 ```
-lib/just_jolt.dart        Jolt (conditional: src/jolt_loader_stub.dart on the web)
-lib/ffi.dart              native only: Jolt and the bindings
-lib/src/jolt_loader.dart  Jolt: jj_init once, availability, hot-restart clean-up
-lib/src/native/bindings.g.dart   ffigen (ffi-native): jj_* + joltc shapes/body interface
+lib/just_jolt.dart        Jolt (conditional: native or web)
+lib/ffi.dart              Jolt and the bindings (conditional)
+lib/memory.dart           pointers, structs, arenas, handles (conditional)
+lib/src/jolt_loader.dart  Jolt, native: jj_init once, availability, hot-restart clean-up
+lib/src/native/           bindings.g.dart: ffigen (ffi-native), jj_* + joltc shapes/body
+                          interface; memory.dart: dart:ffi and package:ffi, re-exported
+lib/src/web/              jolt_loader.dart: Jolt; library.dart: the WebAssembly instance;
+                          memory.dart: dart:ffi's names over its memory; bindings.g.dart
+lib/assets/just_jolt.wasm the web's library, built by tool/build_web.dart
 hook/build.dart           two-stage native build, only with `build: true`
+tool/generate_web.dart    writes the web's side from the native bindings
 src/jj/jj.h, jj_capi.cpp  our C layer (one TU with joltc.cpp)
+src/web/                  generated: the web's C entry points and its export list
 src/jolt/Jolt, src/joltc  vendored Jolt v5.6.0 and joltc 886e088
 ```
 
@@ -17,6 +24,16 @@ just_jolt is plain Dart and depends on no other just_* package: it makes Jolt us
 Nothing is built unless the app's own pubspec sets `hooks: user_defines: just_jolt: build: true` (only the root package's user-defines reach a hook). An app that has just_jolt only through another package — a 2-D game on a physics engine that can also do 3-D — neither compiles nor ships Jolt, and `Jolt.start` says what to add.
 
 Stage 1 makes the static `jolt_core` from 6 generated unity files; stage 2 makes the bundled `just_jolt` library from `jj_capi.cpp`, which `#include`s `joltc.cpp` and `joltc_assert.cpp` so our layer can use Jolt's C++ API and joltc's internals (its `JPH_PhysicsSystem` wrapper) directly. Both stages get one defines map; `JPH_SHARED_LIBRARY_BUILD` (stage 2) exports joltc's `JPH_*` functions along with our `jj_*` ones. On Android only arm64-v8a and x86_64 build: finalizer tokens carry 64-bit handles in a pointer.
+
+## The web
+
+Browsers have no `dart:ffi`, so the web has its own way to the same C functions:
+
+- **The library.** `tool/build_web.dart` compiles the same C++ as the hook (the unity files, `jj_capi.cpp`) with Emscripten into one WebAssembly file without any JavaScript of its own, on one thread, with Jolt's SSE code turned into WebAssembly SIMD. It ships in `lib/assets`, since an app's developer can't be asked to have Emscripten. It imports three functions (memory growth, a clock, writing to the console), which `lib/src/web/library.dart` gives it.
+- **The bindings.** `tool/generate_web.dart` reads `lib/src/native/bindings.g.dart` and writes a Dart function for every C function and a class for every struct, with the same names and types, over the library's memory. The offsets it uses are the C compiler's: `src/web/jj_web.g.cpp` holds a `static_assert` for the size and for every field of every struct, so a layout that differs does not compile. `test/web_library_test.dart` fails when the bindings or the library are older than what they are made from.
+- **Memory.** `lib/memory.dart` is `dart:ffi` and `package:ffi` on native platforms and classes of the same names on the web, so code over the bindings (just_physics_engine's `JoltWorld`) is one source. The memory can grow during any call that allocates, and every JavaScript view over it is dead from then on: `Pointer.asTypedList` makes a new view each time it finds the buffer changed, and `FloatBuffer` and `HandleBuffer` hold a Dart list to read into where the contents are kept.
+- **Handles.** JavaScript's integers are exact to 53 bits, so under `__EMSCRIPTEN__` a world's generation has 21 bits, and the upper part of an object's handle 21: 10 of its world's generation, 3 of its kind, 8 of its slot. The native split is untouched. A handle comes back only after a slot's generation has gone round, which is 1,024 worlds made in the same slot. A 64-bit integer can't cross to JavaScript cheaply, so functions that take or return handles have a twin, `jjw_*`, that uses doubles.
+- **Loading** is asynchronous there and nowhere else, which is why `Jolt.load` exists beside `Jolt.start`; native platforms have it too, and it is `start`.
 
 ## Who calls what
 
@@ -72,4 +89,4 @@ A moved centre of mass wraps the body's shape in an `OffsetCenterOfMassShape` wh
 
 ## Tests
 
-`dart test` (the VM): `test/native_test.dart` (raw bindings: create/step/destroy, handle kinds, teardown in any order, 200 worlds, repeated hot restarts, ragdolls, vehicles), `test/loader_test.dart` (`Jolt`), `test/restitution_test.dart` (each combine rule on a bouncy ball and a dead floor) and `test/build_switch_test.dart` (the hook builds nothing without `build: true`). `test/web_test.dart` runs in a browser (`dart test -p chrome`, with or without `--compiler dart2wasm`) and checks that `package:just_jolt/just_jolt.dart` compiles there and `Jolt` says it cannot run. Bodies, events, queries, joints, ragdolls, vehicles and characters through a whole physics interface are tested where that interface lives, in just_physics_engine (`test/physics_3d/jolt_*_test.dart`).
+`dart test` (the VM): `test/native_test.dart` (raw bindings: create/step/destroy, handle kinds, teardown in any order, 200 worlds, repeated hot restarts, ragdolls, vehicles), `test/loader_test.dart` (`Jolt`), `test/restitution_test.dart` (each combine rule on a bouncy ball and a dead floor), `test/build_switch_test.dart` (the hook builds nothing without `build: true`) and `test/web_library_test.dart` (the web's side is up to date). The first three run in a browser as well (`dart test -p chrome`, with or without `--compiler dart2wasm`), with `test/web_test.dart`: loading, and memory that moves. Bodies, events, queries, joints, ragdolls, vehicles and characters through a whole physics interface are tested where that interface lives, in just_physics_engine (`test/physics_3d/jolt_*_test.dart`).

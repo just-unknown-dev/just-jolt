@@ -2,13 +2,8 @@
 // bounciness. A ball that bounces fully (1) dropped on a floor that does
 // not bounce at all (0).
 
-@TestOn('vm')
-library;
-
-import 'dart:ffi';
-
-import 'package:ffi/ffi.dart';
 import 'package:just_jolt/ffi.dart';
+import 'package:just_jolt/memory.dart';
 import 'package:test/test.dart';
 
 /// How fast the ball rises at its best after landing, m/s (+Y up here).
@@ -68,7 +63,7 @@ double _bestRise(int combine) => using((arena) {
 });
 
 void main() {
-  setUpAll(() => expect(Jolt.start(), isNull));
+  setUpAll(() async => expect(await Jolt.load(), isNull));
 
   test("Jolt's own rule (the default) is the bouncier: the ball bounces", () {
     expect(_bestRise(JJ_COMBINE_DEFAULT), greaterThan(3));

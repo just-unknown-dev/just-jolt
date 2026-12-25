@@ -1,16 +1,13 @@
-// Jolt: the native library is in this package's own build (its pubspec
-// asks for it), starts once, and counts its worlds.
+// Jolt: the library is in this package's own build (its pubspec asks for
+// it) or, in a browser, loaded; it starts once, and counts its worlds.
 
-@TestOn('vm')
-library;
-
-import 'dart:ffi';
-
-import 'package:ffi/ffi.dart';
 import 'package:just_jolt/ffi.dart';
+import 'package:just_jolt/memory.dart';
 import 'package:test/test.dart';
 
 void main() {
+  setUpAll(() async => expect(await Jolt.load(), isNull));
+
   test('starts, and says so again without starting twice', () {
     expect(Jolt.start(), isNull);
     expect(Jolt.start(workerThreads: 1), isNull);

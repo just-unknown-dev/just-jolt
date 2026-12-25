@@ -10,13 +10,12 @@
 //       just_jolt:
 //         build: true
 
-import 'dart:ffi';
-
-import 'package:ffi/ffi.dart';
 import 'package:just_jolt/ffi.dart';
+import 'package:just_jolt/memory.dart';
 
-void main() {
-  final reason = Jolt.start();
+Future<void> main() async {
+  // Loads the library on the web; the same as Jolt.start() elsewhere.
+  final reason = await Jolt.load();
   if (reason != null) {
     print('Jolt cannot run: $reason');
     return;

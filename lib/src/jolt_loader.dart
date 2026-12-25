@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'native/bindings.g.dart';
 
 /// Jolt Physics in this process: whether its native library is in the
@@ -11,8 +13,24 @@ import 'native/bindings.g.dart';
 /// objects are gone but the native worlds are not. Use Jolt from one
 /// isolate per process.
 abstract final class Jolt {
+  /// Where the web's library is in this package; nothing on this platform.
+  static const String webLibrary = 'packages/just_jolt/assets/just_jolt.wasm';
+
   static bool _started = false;
   static String? _reason;
+
+  /// Why Jolt can never run here, or null when it can. Finding out starts
+  /// it, as [start].
+  static String? get unsupportedReason => start();
+
+  /// Makes Jolt ready, whatever the platform needs for that: null when it
+  /// is, otherwise why it is not. On the web this loads its WebAssembly
+  /// library, from [read] or from next to the page; here the library is in
+  /// the app, so [read] is not called and this is [start].
+  static Future<String?> load({
+    Future<Uint8List> Function()? read,
+    int workerThreads = -1,
+  }) async => start(workerThreads: workerThreads);
 
   /// Starts Jolt with a job system of [workerThreads] threads (below 0:
   /// cores minus one). Null when Jolt is ready, otherwise why it is not —
