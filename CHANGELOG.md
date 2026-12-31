@@ -1,3 +1,10 @@
+## Unreleased
+
+### Fixed
+
+* An anti-roll bar moves load from one wheel to the other and no more than the lighter one carries. It pushed as hard as the lean asked, which lifted the vehicle: at a 10 cm kerb a truck with a bar of 12000 hopped off its wheels and rolled over, and with 28000 a bus did on flat ground. Bends are as they were; kerbs tip a vehicle less, at any stiffness.
+* `JJ_VehicleSettings.antiRollStiffness` says what it is: not N/m but a speed, the same for any weight.
+
 ## 0.5.0
 
 Jolt in the browser.

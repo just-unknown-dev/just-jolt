@@ -3640,8 +3640,10 @@ final class JJ_VehicleSettings extends ffi.Struct {
   @ffi.Float()
   external double limitedSlipRatio;
 
-  /// Each anti-roll bar's stiffness (N/m), one per pair of wheels; 0 for
-  /// none.
+  /// Each anti-roll bar's stiffness, one per pair of wheels; 0 for none. Not
+  /// a force: Jolt adds it to the springs as a speed (1/s^2: how fast it
+  /// rights a lean), so one number holds back any weight. A bar moves no more
+  /// than the lighter wheel carries, so none lifts the vehicle.
   @ffi.Float()
   external double antiRollStiffness;
 

@@ -1918,6 +1918,43 @@ static bool finite3(const float* v) {
   return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
+/// Sets how stiff the anti-roll bars of a vehicle may be in this step, up to
+/// `stiffness`. Called once its wheels have found the ground.
+///
+/// A bar moves load from an axle's lighter wheel to the other. Jolt's pushes
+/// the squeezed wheel up as hard as the lean asks, but it cannot pull the other
+/// down: past the load that one still carries, it only goes slack, and the rest
+/// of the push lifts the vehicle. It hopped off its wheels at a kerb and rolled
+/// over. So a bar moves no more than that load.
+///
+/// It is also held below what the springs can follow in one step, or it would
+/// rock the vehicle from side to side.
+static void limitAntiRollBars(VehicleConstraint& vehicle, float stiffness, float dt) {
+  for (VehicleAntiRollBar& bar : vehicle.GetAntiRollBars()) {
+    const Wheel* left = vehicle.GetWheel(bar.mLeftWheel);
+    const Wheel* right = vehicle.GetWheel(bar.mRightWheel);
+    float lean = right->GetSuspensionLength() - left->GetSuspensionLength();
+    const Wheel* light = lean > 0.0f ? right : left;
+    const WheelSettings* settings = light->GetSettings();
+    float omega = 2.0f * JPH_PI * settings->mSuspensionSpring.mFrequency;
+    // Jolt's soft springs: a push (stiffness * lean * dt, a speed) moves the
+    // wheel by one part in 1 + 1 / (dt * give).
+    float give = 2.0f * settings->mSuspensionSpring.mDamping * omega + dt * omega * omega;
+    // A lean moves the four wheels at most three times as easily as one wheel
+    // moves alone, wherever they are under the body.
+    float most = (1.0f + 2.0f / (3.0f * dt * give)) / (dt * dt);
+    lean = std::abs(lean);
+    if (lean > 1.0e-6f) {
+      // What the lighter wheel carries, as the same speed.
+      float squeezed = settings->mSuspensionMaxLength + settings->mSuspensionPreloadLength -
+                       light->GetSuspensionLength();
+      float carried = omega * omega / give * std::max(0.0f, squeezed);
+      most = std::min(most, carried / (lean * dt));
+    }
+    bar.mStiffness = std::min(stiffness, most);
+  }
+}
+
 int64_t jj_vehicle_create(int64_t body, const JJ_VehicleSettings* s) {
   std::lock_guard<std::recursive_mutex> guard(gLock);
   commitStack();
@@ -2088,6 +2125,13 @@ int64_t jj_vehicle_create(int64_t body, const JJ_VehicleSettings* s) {
   v->ground = std::make_unique<JjWheelGround>(w);
   v->tester->SetBodyFilter(v->ground.get());
   v->constraint->SetVehicleCollisionTester(v->tester);
+  if (s->antiRollStiffness > 0.0f) {
+    v->constraint->SetPostCollideCallback(
+        [stiffness = s->antiRollStiffness](VehicleConstraint& vehicle,
+                                           const PhysicsStepListenerContext& context) {
+          limitAntiRollBars(vehicle, stiffness, context.mDeltaTime);
+        });
+  }
   w->system->AddConstraint(v->constraint);
   w->system->AddStepListener(v->constraint);
   bodies.ActivateBody(id);

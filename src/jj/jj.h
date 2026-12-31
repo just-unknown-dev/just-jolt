@@ -457,8 +457,10 @@ typedef struct JJ_VehicleSettings {
   /// the other (max / min wheel speed) before torque goes to the slower.
   float differentialRatio;
   float limitedSlipRatio;
-  /// Each anti-roll bar's stiffness (N/m), one per pair of wheels; 0 for
-  /// none.
+  /// Each anti-roll bar's stiffness, one per pair of wheels; 0 for none. Not
+  /// a force: Jolt adds it to the springs as a speed (1/s^2: how fast it
+  /// rights a lean), so one number holds back any weight. A bar moves no more
+  /// than the lighter wheel carries, so none lifts the vehicle.
   float antiRollStiffness;
   /// How many wheels (1 to JJ_VEHICLE_MAX_WHEELS), in left-right pairs:
   /// 0 left and 1 right, 2 left and 3 right, ...

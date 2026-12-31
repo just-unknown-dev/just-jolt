@@ -41,12 +41,14 @@ int _body(
   Pointer<JPH_Shape> shape, {
   double x = 0,
   double y = 0,
+  double z = 0,
   int motion = JJ_MOTION_DYNAMIC,
 }) {
   final s = arena<JJ_BodySettings>();
   s.ref
     ..position[0] = x
     ..position[1] = y
+    ..position[2] = z
     ..rotation[3] = 1
     ..motionType = motion
     ..friction = 0.5
@@ -176,7 +178,7 @@ int _carBody(
 
 /// Four wheels on [body], front first; it faces -Z with -Y up, so its
 /// right is -X.
-int _vehicle(Arena arena, int body, {double comY = 0}) {
+int _vehicle(Arena arena, int body, {double comY = 0, double antiRoll = 1000}) {
   final s = arena<JJ_VehicleSettings>();
   s.ref
     ..up[1] = -1
@@ -189,7 +191,7 @@ int _vehicle(Arena arena, int body, {double comY = 0}) {
     ..gearCount = 5
     ..reverseGearRatio = -2.9
     ..differentialRatio = 3.42
-    ..antiRollStiffness = 1000
+    ..antiRollStiffness = antiRoll
     ..wheelCount = 4;
   const ratios = [2.66, 1.78, 1.3, 1.0, 0.74];
   for (var g = 0; g < ratios.length; g++) {
@@ -761,6 +763,58 @@ void main() {
         expect(now[0], lessThan(start[0] - 1), reason: 'its right is -X');
       });
     });
+
+    // A bar only moves load from one wheel to the other. One that pushed as
+    // hard as the lean asks lifted the whole vehicle: it hopped off its
+    // wheels at a kerb, or with no kerb at all, and rolled over.
+    for (final (stiffness, kerb) in [
+      (3000.0, true),
+      (12000.0, true),
+      (28000.0, true),
+      (60000.0, false),
+    ]) {
+      test('a bar of ${stiffness.round()} keeps it on its wheels '
+          '${kerb ? 'over a kerb' : 'in a bend on flat ground'}', () {
+        using((arena) {
+          final world = _world(arena);
+          _ground(arena, world);
+          if (kerb) {
+            // 10 cm high, under the left wheels only, 4 m long.
+            final shape = _boxShape(arena, 2);
+            _body(
+              arena,
+              world,
+              shape,
+              x: 2.5,
+              y: 1.9,
+              z: -12,
+              motion: JJ_MOTION_STATIC,
+            );
+            jj_shape_release(shape.cast());
+          }
+          final body = _carBody(arena, world);
+          final vehicle = _vehicle(arena, body, comY: 0.4, antiRoll: stiffness);
+          final state = arena<JJ_VehicleState>();
+          var lean = 0.0, off = 0;
+          for (var i = 0; i < 60 * 14; i++) {
+            jj_vehicle_state(vehicle, state, nullptr, 0);
+            final slow = state.ref.forwardSpeed < (kerb ? 5 : 12);
+            final steering = kerb || i < 240 ? 0.0 : 0.3;
+            jj_vehicle_set_input(vehicle, slow ? 0.5 : 0, steering, 0, 0);
+            jj_world_step(world, _dt, 1);
+            if (i < 90) continue;
+            if (state.ref.wheelsOnGround == 0) off++;
+            // How far its up (-Y) is from the world's.
+            final at = _place(arena, world, body);
+            final up = 1 - 2 * (at[3] * at[3] + at[5] * at[5]);
+            lean = math.max(lean, math.acos(up.clamp(-1.0, 1.0)));
+          }
+          expect(_place(arena, world, body)[2], lessThan(-15), reason: 'drove');
+          expect(lean * 180 / math.pi, lessThan(8), reason: 'degrees');
+          expect(off, 0, reason: 'steps with no wheel on the ground');
+        });
+      });
+    }
 
     test('wheel transforms sit at the wheels, under the body', () {
       using((arena) {
