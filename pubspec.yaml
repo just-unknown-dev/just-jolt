@@ -1,5 +1,5 @@
 name: just_jolt
-description: "Jolt Physics v5.6.0 for Dart: joltc's C API and a C layer for batched reads, events, queries, characters and joints, compiled from source by a build hook, and WebAssembly for the web."
+description: "Jolt Physics v5.6.0 for Dart: joltc's C API and a C layer for batched reads, events, queries, characters and joints, compiled by a build hook, and as WebAssembly on the web."
 version: 0.5.0
 homepage: https://github.com/just-unknown-dev/just-jolt
 repository: https://github.com/just-unknown-dev/just-jolt
